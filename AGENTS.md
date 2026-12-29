@@ -27,6 +27,8 @@ TokTaken/
 │   └── api/               # @toktaken/api — AdonisJS 7 REST API + PostgreSQL + Pluggable Telemetry Store
 ├── packages/
 │   └── shared/            # @toktaken/shared — Cross-app domain types, telemetry event/query specs, API envelopes
+├── crates/
+│   └── toktaken-rs/       # One-shot incremental scanner & uploader in Rust (cargo, outside the pnpm workspace)
 ├── docs/
 │   ├── design-system.md          # Living frontend design system specification (single source of truth)
 │   ├── telemetry-duration.md     # Turn/request duration reliability, zero-duration exclusion & capping rules
