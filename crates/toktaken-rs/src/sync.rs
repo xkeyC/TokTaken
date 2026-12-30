@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::mask::Mask;
 use crate::model::Turn;
 use crate::normalize::sanitize;
 use crate::scan::{self, Ctx, Output, Unit};
@@ -173,7 +174,7 @@ impl Ledger<'_> {
     }
 }
 
-pub fn run(ctx: Ctx, opts: &Options, clients: &[Client], state_dir: &Path) -> io::Result<Report> {
+pub fn run(ctx: Ctx, opts: &Options, clients: &[Client], state_dir: &Path, mask: &Mask) -> io::Result<Report> {
     let units = scan::discover(&opts.harnesses, &ctx);
     let spool = spool_files(state_dir);
     let mut report = Report {
@@ -225,7 +226,7 @@ pub fn run(ctx: Ctx, opts: &Options, clients: &[Client], state_dir: &Path) -> io
             }
             queues.push(tx);
         }
-        collect(&inbox, &queues, &ledger, &mut report, opts, units.len())
+        collect(&inbox, &queues, &ledger, &mut report, opts, mask, units.len())
     })?;
 
     let mut ledger = ledger.into_inner().unwrap();
@@ -265,6 +266,7 @@ fn collect(
     ledger: &Mutex<Ledger>,
     report: &mut Report,
     opts: &Options,
+    mask: &Mask,
     total: usize,
 ) -> io::Result<()> {
     let mut batchers: Vec<Batcher> = queues.iter().map(|_| Batcher::default()).collect();
@@ -280,7 +282,8 @@ fn collect(
         if let Some(event) = event {
             next_owner += 1;
             let (pending, turns, targets) = match event {
-                Event::Scanned(harness, out) => {
+                Event::Scanned(harness, mut out) => {
+                    out.turns.iter_mut().for_each(|t| mask.apply(t));
                     progress.scanned += 1;
                     let stats = report.harnesses.entry(harness).or_default();
                     stats.scanned += out.scanned;
@@ -299,10 +302,12 @@ fn collect(
                     (pending, out.turns, (0..queues.len()).collect::<Vec<_>>())
                 }
                 Event::Spooled(entry, turn) => {
+                    let mut turn = sanitize(*turn);
+                    mask.apply(&mut turn);
                     let l = ledger.lock().unwrap();
                     let targets = (0..queues.len()).filter(|i| entry.is_pending(&l.clients[*i].name)).collect();
                     // Older clients queued values the database cannot store.
-                    (Pending::Spool(entry), vec![sanitize(*turn)], targets)
+                    (Pending::Spool(entry), vec![turn], targets)
                 }
             };
             {

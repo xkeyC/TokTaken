@@ -1,5 +1,6 @@
 mod config;
 mod jsonl;
+mod mask;
 mod model;
 mod normalize;
 mod scan;
@@ -11,6 +12,7 @@ mod upload;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use crate::mask::Mask;
 use crate::scan::{Ctx, HARNESSES};
 use crate::sync::{Options, Report};
 use crate::time::{now_ms, parse_iso};
@@ -179,6 +181,7 @@ fn execute(args: Args) -> Result<bool, String> {
     unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, 10) };
 
     let state_dir = &config.state_dir;
+    let mask = Mask::load(&config.config_dir, !args.dry_run)?;
     let _lock = if args.dry_run {
         None
     } else {
@@ -202,7 +205,7 @@ fn execute(args: Args) -> Result<bool, String> {
         dry_run: args.dry_run,
         commit: args.upstreams.is_empty(),
     };
-    let report = sync::run(ctx, &opts, &clients, state_dir).map_err(|e| e.to_string())?;
+    let report = sync::run(ctx, &opts, &clients, state_dir, &mask).map_err(|e| e.to_string())?;
     Ok(print_report(&report, &clients))
 }
 

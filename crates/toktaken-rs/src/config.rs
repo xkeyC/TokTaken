@@ -22,6 +22,7 @@ pub struct Upstream {
 pub struct Config {
     pub upstreams: Vec<Upstream>,
     pub disabled: bool,
+    pub config_dir: PathBuf,
     pub state_dir: PathBuf,
 }
 
@@ -41,8 +42,11 @@ fn app_dir(own: &str, xdg: &str, fallback: &str) -> PathBuf {
 }
 
 pub fn load() -> Config {
-    let file = app_dir("TOKTAKEN_CONFIG_DIR", "XDG_CONFIG_HOME", ".config").join("config.json");
-    let stored: Value = std::fs::read(file).ok().and_then(|raw| serde_json::from_slice(&raw).ok()).unwrap_or_default();
+    let config_dir = app_dir("TOKTAKEN_CONFIG_DIR", "XDG_CONFIG_HOME", ".config");
+    let stored: Value = std::fs::read(config_dir.join("config.json"))
+        .ok()
+        .and_then(|raw| serde_json::from_slice(&raw).ok())
+        .unwrap_or_default();
     let disabled = match env_text("TOKTAKEN_DISABLED").map(|v| v.to_lowercase()).as_deref() {
         Some("1" | "true" | "yes") => true,
         Some("0" | "false" | "no") => false,
@@ -56,6 +60,7 @@ pub fn load() -> Config {
             env_text("TOKTAKEN_DEVICE_KEY"),
         ),
         disabled,
+        config_dir,
         state_dir: app_dir("TOKTAKEN_STATE_DIR", "XDG_STATE_HOME", ".local/state"),
     }
 }

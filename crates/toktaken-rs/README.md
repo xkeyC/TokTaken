@@ -15,12 +15,25 @@ Run it from cron or launchd to report periodically; overlapping runs exit immedi
 `toktaken-rs --help` for all options. The exit code is 0 when everything was delivered, 1 when
 something is left for the next run, and 2 for invalid arguments.
 
+## Privacy
+
+Only usage metadata is uploaded: models, token counts, timings, statuses, tool versions and
+subagent roles. Prompts, replies, code and file paths are never part of the payload.
+
+Session, turn, request and agent ids, project names and all tag values are replaced with keyed
+digests, such as `project_3f9a0c1b2d4e`. The key is created on first use in `mask.key` next to
+`config.json` and is never uploaded. Keep it: with a new key, uploading the same data again counts
+it twice. Copy it to other machines if a project should have the same name on all of them.
+
 ## Compatibility with `@toktaken/harness-cli`
 
 - Reads the same `config.json` and environment variables. Run `toktaken setup` or set
   `TOKTAKEN_API_URL` and `TOKTAKEN_DEVICE_KEY` first.
-- Shares `cursors/`, `spool/` and `dead-letter/`, and produces the same turn and request ids, so
-  switching between the two does not duplicate data. Turns still queued in the spool are uploaded.
+- Shares `cursors/`, `spool/` and `dead-letter/`, so either tool continues where the other stopped.
+  Turns still queued in the spool are uploaded, masked.
+- Uploads masked ids, which the server cannot match with unmasked ones. Re-uploading data that the
+  official CLI or an earlier version already reported (`--include-reported`) counts it twice,
+  unless the device's old data is deleted first.
 - Keeps its own `scan-state.json` in the state directory. Deleting it only costs a full rescan.
 
 Intended differences:
