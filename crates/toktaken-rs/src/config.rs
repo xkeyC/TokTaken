@@ -1,13 +1,15 @@
-//! Read-only view of the configuration the official CLI writes.
+//! Configuration shared with the official CLI.
 
 use std::collections::HashSet;
 use std::env;
+use std::io;
 use std::path::{Path, PathBuf};
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::jsonl::text;
 use crate::normalize::absolute;
+use crate::store::write_atomic;
 
 const DEFAULT_API_URL: &str = "http://localhost:3333";
 
@@ -91,8 +93,7 @@ fn resolve_upstreams(
             },
         );
     }
-    let primary =
-        list.iter().position(|u| u.name == "default").or_else(|| list.iter().position(|u| u.enabled)).unwrap_or(0);
+    let primary = primary_index(&list);
     if let Some(url) = env_url {
         list[primary].api_url = url;
     }
@@ -100,6 +101,45 @@ fn resolve_upstreams(
         list[primary].device_key = Some(key);
     }
     list
+}
+
+/// The upstream that single-server settings refer to.
+fn primary_index(list: &[Upstream]) -> usize {
+    list.iter().position(|u| u.name == "default").or_else(|| list.iter().position(|u| u.enabled)).unwrap_or(0)
+}
+
+impl Config {
+    pub fn primary(&self) -> &Upstream {
+        &self.upstreams[primary_index(&self.upstreams)]
+    }
+}
+
+/// Points the stored upstream for `url` at a new key, or the default one if there is none.
+/// Everything else in the file is kept.
+pub fn save_device_key(config_dir: &Path, url: &str, key: &str) -> io::Result<PathBuf> {
+    let path = config_dir.join("config.json");
+    let mut stored: Value = match std::fs::read(&path) {
+        Ok(raw) => serde_json::from_slice(&raw)?,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => json!({}),
+        Err(e) => return Err(e),
+    };
+    if !stored.is_object() {
+        return Err(io::Error::other(format!("{} is not a JSON object", path.display())));
+    }
+    let same_url = |v: &Value| v["apiUrl"].as_str().and_then(api_url).as_deref() == Some(url);
+    let listed = stored["upstreams"].as_array().and_then(|l| l.iter().position(same_url));
+    let top_level = listed.is_none() || same_url(&stored);
+    if let Some(i) = listed {
+        stored["upstreams"][i]["deviceKey"] = json!(key);
+    }
+    if top_level {
+        stored["apiUrl"] = json!(url);
+        stored["deviceKey"] = json!(key);
+    }
+    let mut out = serde_json::to_vec_pretty(&stored)?;
+    out.push(b'\n');
+    write_atomic(&path, &out)?;
+    Ok(path)
 }
 
 fn parse_list(v: &Value, generate_names: bool) -> Vec<Upstream> {
@@ -131,7 +171,7 @@ fn valid_name(name: &str) -> bool {
         && name.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || b"._-".contains(&c))
 }
 
-fn api_url(raw: &str) -> Option<String> {
+pub fn api_url(raw: &str) -> Option<String> {
     let trimmed = raw.trim().trim_end_matches('/');
     let url = url::Url::parse(trimmed).ok()?;
     matches!(url.scheme(), "http" | "https").then(|| trimmed.to_owned())
@@ -140,7 +180,6 @@ fn api_url(raw: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
 
     #[test]
     fn legacy_and_named_upstreams() {
@@ -163,5 +202,33 @@ mod tests {
         let stored = json!({"upstreams": [{"name": "b", "apiUrl": "https://b.test", "deviceKey": "x"}]});
         let u = resolve_upstreams(&stored, None, Some("https://e.test".into()), Some("y".into()));
         assert_eq!((u.len(), u[0].api_url.as_str(), u[0].device_key.as_deref()), (1, "https://e.test", Some("y")));
+    }
+
+    #[test]
+    fn saving_a_key_keeps_other_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let save = |before: Value, url: &str| -> Value {
+            std::fs::write(&path, before.to_string()).unwrap();
+            save_device_key(dir.path(), url, "new").unwrap();
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap()
+        };
+        let got = save(json!({"apiUrl": "https://a.test/", "deviceKey": "old", "debug": true}), "https://a.test");
+        assert_eq!(got, json!({"apiUrl": "https://a.test", "deviceKey": "new", "debug": true}));
+
+        let list = json!({"apiUrl": "https://a.test", "deviceKey": "old", "upstreams": [
+            {"name": "a", "apiUrl": "https://a.test", "deviceKey": "old"},
+            {"name": "b", "apiUrl": "https://b.test", "deviceKey": "b"},
+        ]});
+        let keys = |v: &Value| {
+            [&v["deviceKey"], &v["upstreams"][0]["deviceKey"], &v["upstreams"][1]["deviceKey"]]
+                .map(|k| k.as_str().unwrap().to_owned())
+        };
+        assert_eq!(keys(&save(list.clone(), "https://a.test")), ["new", "new", "b"]);
+        assert_eq!(keys(&save(list, "https://b.test")), ["old", "old", "new"]);
+
+        std::fs::write(&path, "{broken").unwrap();
+        assert!(save_device_key(dir.path(), "https://a.test", "new").is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"{broken");
     }
 }

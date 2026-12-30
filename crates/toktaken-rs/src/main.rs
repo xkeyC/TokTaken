@@ -1,5 +1,6 @@
 mod config;
 mod jsonl;
+mod login;
 mod mask;
 mod model;
 mod normalize;
@@ -20,6 +21,7 @@ use crate::upload::Client;
 
 const HELP: &str = "\
 Usage: toktaken-rs [sync] [<harness>...|all] [options]
+       toktaken-rs login [--api-url <url>]
 
 Scans local agent sessions for new token usage and uploads it once. Installs no hooks and
 leaves nothing running; run it from cron or launchd to report periodically.
@@ -37,8 +39,9 @@ Options:
   -h, --help
   -V, --version
 
-Upstreams and device keys come from the official CLI's config.json, or from
-TOKTAKEN_API_URL and TOKTAKEN_DEVICE_KEY.
+`login` creates a device key by approving this device in the browser and stores it in
+config.json, which is shared with the official CLI. TOKTAKEN_API_URL and TOKTAKEN_DEVICE_KEY
+override the file.
 ";
 
 struct Args {
@@ -53,6 +56,7 @@ struct Args {
 }
 
 enum Command {
+    Login(Option<String>),
     Sync(Args),
     Help,
     Version,
@@ -71,6 +75,9 @@ fn parse_args(raw: impl Iterator<Item = String>) -> Result<Command, String> {
         threads: (cores / 2).clamp(1, 6),
     };
     let mut raw = raw.peekable();
+    if raw.next_if(|a| a == "login").is_some() {
+        return parse_login(raw);
+    }
     raw.next_if(|a| a == "sync");
     while let Some(arg) = raw.next() {
         let (flag, inline) = match arg.split_once('=') {
@@ -114,6 +121,21 @@ fn parse_args(raw: impl Iterator<Item = String>) -> Result<Command, String> {
     Ok(Command::Sync(args))
 }
 
+fn parse_login(mut raw: impl Iterator<Item = String>) -> Result<Command, String> {
+    let mut url = None;
+    while let Some(arg) = raw.next() {
+        match arg.as_str() {
+            "-h" | "--help" => return Ok(Command::Help),
+            "--api-url" => {
+                let v = raw.next().ok_or("--api-url needs a value")?;
+                url = Some(config::api_url(&v).ok_or(format!("invalid --api-url value: {v}"))?);
+            }
+            _ => return Err(format!("unknown argument: {arg}")),
+        }
+    }
+    Ok(Command::Login(url))
+}
+
 fn parse_since(raw: &str, now: i64) -> Option<i64> {
     let raw = raw.trim();
     let unit = match raw.chars().last()?.to_ascii_lowercase() {
@@ -129,6 +151,15 @@ fn parse_since(raw: &str, now: i64) -> Option<i64> {
 fn main() -> ExitCode {
     let args = match parse_args(std::env::args().skip(1)) {
         Ok(Command::Sync(args)) => args,
+        Ok(Command::Login(url)) => {
+            return match login::run(&config::load(), url, login::open_browser) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("toktaken-rs: {e}");
+                    ExitCode::FAILURE
+                }
+            };
+        }
         Ok(Command::Help) => {
             print!("{HELP}");
             return ExitCode::SUCCESS;

@@ -6,6 +6,7 @@ token usage, uploads it and exits. It installs no hooks and leaves no process be
 ```sh
 cargo install --path crates/toktaken-rs
 
+toktaken-rs login              # create a device key in the browser
 toktaken-rs --dry-run          # show what would be uploaded
 toktaken-rs                    # scan and upload every harness
 toktaken-rs codex --since 7d   # limit the harness and time range
@@ -27,8 +28,8 @@ it twice. Copy it to other machines if a project should have the same name on al
 
 ## Compatibility with `@toktaken/harness-cli`
 
-- Reads the same `config.json` and environment variables. Run `toktaken setup` or set
-  `TOKTAKEN_API_URL` and `TOKTAKEN_DEVICE_KEY` first.
+- Uses the same `config.json` and environment variables. `login` updates only the server address
+  and device key.
 - Shares `cursors/`, `spool/` and `dead-letter/`, so either tool continues where the other stopped.
   Turns still queued in the spool are uploaded, masked.
 - Uploads masked ids, which the server cannot match with unmasked ones. Re-uploading data that the
