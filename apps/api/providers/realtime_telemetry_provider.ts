@@ -1,4 +1,5 @@
 import type { ApplicationService } from '@adonisjs/core/types'
+import telemetryConfig from '#config/telemetry'
 import DeviceKeyGenerator from '#auth/device/device_key_generator'
 import DeviceRepository from '#repositories/device_repository'
 import OrganizationRepository from '#repositories/organization_repository'
@@ -31,7 +32,9 @@ export default class RealtimeTelemetryProvider {
 
     this.app.container.singleton(RealtimeTelemetryStoreContract, async (resolver) => {
       const modelPricingService = await resolver.make(ModelPricingService)
-      return new MemoryRealtimeTelemetryStore(modelPricingService)
+      return new MemoryRealtimeTelemetryStore(modelPricingService, {
+        seedPageSize: telemetryConfig.realtime.seedPageSize,
+      })
     })
 
     this.app.container.singleton(RealtimeWsGateway, async (resolver) => {
@@ -58,7 +61,10 @@ export default class RealtimeTelemetryProvider {
         analyticsService,
         organizationRepository,
         realtimeStore,
-        telemetryStore
+        telemetryStore,
+        {
+          maxDashboardBufferedBytes: telemetryConfig.realtime.dashboardMaxBufferedBytes,
+        }
       )
     })
   }

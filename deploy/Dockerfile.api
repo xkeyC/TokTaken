@@ -1,0 +1,65 @@
+ARG NODE_IMAGE=node:22-bookworm-slim
+
+FROM ${NODE_IMAGE} AS manifests
+WORKDIR /src
+COPY package.json pnpm-lock.yaml pnpm-workspace.yaml turbo.json ./
+COPY apps ./apps
+COPY packages ./packages
+RUN set -eu; \
+    mkdir -p /manifests; \
+    for f in package.json pnpm-lock.yaml pnpm-workspace.yaml turbo.json; do \
+      [ -f "$f" ] && cp "$f" /manifests/; \
+    done; \
+    for f in apps/*/package.json packages/*/package.json; do \
+      [ -f "$f" ] && mkdir -p "/manifests/$(dirname "$f")" && cp "$f" "/manifests/$f"; \
+    done; \
+    find /manifests -exec touch -d '@0' {} +
+
+FROM ${NODE_IMAGE} AS build
+
+ARG NPM_REGISTRY=https://registry.npmjs.org
+ARG PNPM_VERSION=12.6.0
+
+ENV npm_config_registry=${NPM_REGISTRY}
+ENV COREPACK_ENABLE_STRICT=0
+
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/*
+RUN npm install -g "pnpm@${PNPM_VERSION}"
+
+WORKDIR /workspace
+COPY --from=manifests /manifests/ ./
+RUN pnpm install --frozen-lockfile
+
+COPY packages/shared packages/shared
+COPY apps/api apps/api
+
+RUN pnpm --filter @toktaken/shared build \
+ && pnpm --filter @toktaken/api build
+
+RUN pnpm --filter @toktaken/api --prod deploy --legacy /out/api \
+ && mkdir -p /out/app \
+ && cp -a /out/api/node_modules /out/app/node_modules \
+ && rm -rf /out/app/node_modules/@toktaken/shared \
+ && mkdir -p /out/app/node_modules/@toktaken/shared \
+ && cp -a /workspace/packages/shared/package.json /workspace/packages/shared/dist /out/app/node_modules/@toktaken/shared/ \
+ && cp -a /workspace/apps/api/build/. /out/app/ \
+ && test -f /out/app/ace.js \
+ && test -f /out/app/bin/server.js
+
+FROM ${NODE_IMAGE} AS api
+ARG GIT_SHA=unknown
+LABEL org.opencontainers.image.revision=${GIT_SHA}
+ENV NODE_ENV=production
+ENV HOST=0.0.0.0
+ENV PORT=3333
+ENV TZ=UTC
+
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/*
+WORKDIR /app
+COPY --from=build --chown=node:node /out/app/ ./
+USER node
+EXPOSE 3333
+# Keep the existing migration-before-server behavior by default. Large schema
+# changes can use a separate one-off migration job and set this to false on API
+# replicas after that job succeeds.
+CMD ["sh", "-c", "if [ \"${RUN_MIGRATIONS_ON_START:-true}\" != \"false\" ]; then node ace.js migration:run --force || exit $?; fi; exec node bin/server.js"]

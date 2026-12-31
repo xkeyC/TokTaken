@@ -23,8 +23,13 @@ export default class DeviceAuthMiddleware {
 
     ctx.authenticatedDevice = await deviceAuthService.authenticate(rawKey, ctx.request.ip(), {
       clientVersion,
+      deferHeartbeat: true,
     })
-    return next()
+    const result = await next()
+    if (ctx.response.getStatus() < 400) {
+      deviceAuthService.heartbeat(ctx.authenticatedDevice.deviceId, ctx.request.ip(), clientVersion)
+    }
+    return result
   }
 }
 

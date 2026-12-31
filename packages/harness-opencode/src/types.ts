@@ -50,7 +50,15 @@ export interface OpenCodeSessionRecord {
   idleOutcome?: string
 }
 
+export interface OpenCodeToolTiming {
+  id: string
+  name: string
+  start: number
+  end?: number
+}
+
 export interface OpenCodeMessageRecord {
+  tools?: OpenCodeToolTiming[]
   id: string
   sessionId: string
   type: 'user' | 'assistant' | 'idle' | 'system' | 'synthetic' | string

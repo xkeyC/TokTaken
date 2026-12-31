@@ -22,60 +22,49 @@
 
 ## 2. Harness 采集端规则
 
-### 2.1 通用约束（适用于所有 Harness 适配器）
+### 2.1 Turn 的自然跨度和自主工作时长
 
-1. **严禁跨 Turn 边界推算耗时**：估算单次请求耗时时，只能参考同一 Turn 分段内的后续步骤，绝不能借用下一轮 `USER_INPUT` 的时间戳，避免把用户思考、离开或隔夜停顿算进上一轮 Agent 运行时间。
-2. **历史回溯无可靠结束时间时记 `0`**：不要在历史扫描中用当前时钟或猜测值填充缺失的结束时间；可靠则精确上报，不可靠则报 `0` 由聚合层自动排除。
+`startedAt` 和 `endedAt` 保留宿主记录的自然起止时间。Turn 的 `durationMs` 只计 Agent 自主工作的时间。例如，先工作 3 分钟，等待用户批准 35 天，再工作 2 分钟，仍是同一个 Turn，起止时间相隔 35 天零 5 分钟，工作时长为 `300000` 毫秒。等 10 秒也同样扣除。新的用户提示开启新 Turn。不得借用下一轮的提示时间、历史扫描时间或文件修改时间补齐上一轮时长。
 
-### 2.2 Antigravity 适配器实现细节
+Request 的 `durationMs` 是该请求的延迟，`ttftMs` 是首个 Token 的延迟。只有一个请求时也不能用 Turn 时长填补。缺失时分别记 `0`、`null`。仅有首字时间时可保留 TTFT，不能当作请求完成时间。
 
-代码位置：
-- `packages/harness-antigravity/src/transcript-parser.ts`
-- `packages/harness-antigravity/src/adapter.ts`
-- `packages/harness-antigravity/src/sqlite-enrichment.ts`
+实时结束钩子和历史 `sync` 都从同一宿主解析器调用 `packages/harness-core/src/turn-activity.ts`。每个 Turn 单独收集毫秒区间。不再以文件静默 10 分钟为结束标志。等待中的工具或审批不推进持久上报游标。后续有明确结束信号或下一轮提示时，才结算上一轮。旧客户端已上报的前缀仍遵循原有续段 ID 和幂等约定，不回写旧记录。
 
-Antigravity 的 `transcript.jsonl` 仅记录每个 step 的 `created_at`（不包含 `completed_at` 或 `TURN_END`），`Stop` hook 的 stdin 也不携带耗时；精确的 step 结束时间来源于本地会话 SQLite（`conversations/<id>.db`，经 `isEnrichmentConsistentWithStep` 校验 Token 数量一致后才采纳）。
+### 2.2 执行证据、暂停和未知区间
 
-#### Turn 结束时间与 `durationMs` 判定优先级
+1. 统计推理、首字等待、流式传输、工具和 MCP 执行、构建和测试、仍在运行的子代理，以及有调度记录的自动重试退避。带起止证据的区间不按静默时长截断。40 分钟没有输出的构建、6 分钟的网络等待都完整计入。
+2. 通过调用 ID 区分分支。等待人工审批、授权、输入或显式暂停时，只暂停对应分支。明确的全局暂停或休眠停止所有分支。先扣除各分支暂停区间，再对有效区间取并集。三个并发 10 秒的工具合计 10 秒。A 等待审批时，B 的执行仍计入。缺少恢复事件时，暂停持续到该 Turn 结束。时钟倒退不视为恢复。
+3. 仅在缺少请求起点或终点且同一轮有相邻观测时，允许 `estimateGapMs` 采用不超过 30 秒的完整间隔。更长的未知间隔取 0，不取前 30 秒。其余无证据的空白不计时。估算不跨任何显式等待。负值、不可解析时间、超出物理范围的区间不计入，保留其他有效片段。
+4. 只在宿主保证排除人工等待且其总时长与观测一致时才允许 `native`。目前六种适配器均无此保证。Codex 的 `duration_ms`、Claude Code 的 `turn_duration.durationMs` 不能单独证明工作时间。不得从用户输入、工具输出正文或无日志推断审批、睡眠或恢复。
 
-| 优先级 | 场景与来源 | 生效条件 | 结果 |
-| --- | --- | --- | --- |
-| 1 | 会话 SQLite `completed_at` | Turn 末尾 step 存在且通过一致性校验的 `completedAtIso` | 判定为可靠结束时间，按 `endedAt - startedAt`（若为 0 则回退为请求耗时之和）计算 `durationMs` |
-| 2 | 实时 `Stop` hook 时钟（`latestEndedAtIso = ctx.now`） | 仅 `handleHook` 传入，仅作用于**最后一个 Turn 分段**，且满足 `0 <= hookEndMs - lastStepMs <= 30 分钟`（`MAX_FALLBACK_DURATION_MS = 1_800_000`） | 判定为可靠结束时间，以 `hookEndMs` 作为 `endedAt` 并计算 `durationMs`；超过 30 分钟的陈旧/重放 hook 自动忽略 |
-| 3 | 历史回溯（`sync` / `collectTurns`）或缺少 SQLite `completed_at` 的历史 Turn | `collectTurns` 不传 `latestEndedAtIso`，且末尾 step 无 SQLite `completedAtIso` | 保留 `startedAt` / `endedAt` 与全部 Token/费用，**`durationMs` 记为 `0`**，不计入 Agent 运行时长 |
+| Turn 的 `durationSource` | 含义 | 查询传入 `maxTurnDurationMs` 时 |
+| --- | --- | --- |
+| `derived` | 由有执行证据的区间计算 | 保留完整时长 |
+| `native` | 经验证的宿主自主工作时长，预留给明确支持该语义的客户端 | 保留完整时长 |
+| `estimated` | 使用了估算，或缺少部分事件、存在长时间无证据的空白 | 仅对单轮正值封顶 |
+| `unknown` | 无有效工作区间，采集端发 0 | 0 排除，遇到正值按低置信度封顶 |
+| 未提供或 `null` | 旧客户端和历史记录 | 仅对单轮正值封顶 |
 
-#### 单条 `PLANNER_RESPONSE` 请求耗时估算
+### 2.3 各宿主实际可用的证据与限制
 
-1. 优先使用通过一致性校验的 SQLite `durationMs`。
-2. 缺失时仅在**当前 Turn 分段（`segment.steps`）内**查找紧邻下一步的 `created_at`（若为最新分段最后一条请求且来自实时 `Stop` hook，则允许回退到 `latestEndedAtIso`）。
-3. 仅当 `0 <= delta <= 30 分钟`（`MAX_FALLBACK_DURATION_MS`）时采纳该差值，否则记 `0`。
+| 宿主 | 识别规则 | 局限 |
+| --- | --- | --- |
+| Codex CLI / App | 按 `task_started`、`turn_context.turn_id`、`task_complete`、`turn_aborted` 分段。读取 `item_completed.started_at_ms/completed_at_ms` 的推理、回答、命令、文件、MCP 等执行时间。按 `call_id` 配对 `function_call` / `custom_tool_call` 与相应输出，识别 `request_user_input`、`request_permissions` 和可用的 `exec_approval_request`、`apply_patch_approval_request`，在执行开始或返回时恢复。 | 日志版本对审批事件的持久化不同。只有用量记录时无法确定请求发出时刻。首请求 TTFT 须与响应边界相符。流式读取只保留调用类型、名称和 ID，丢弃参数与结果。 |
+| Claude Code | 用户提示分段，工具结果、压缩摘要不另起一轮。将 `api-request.id` 与 `assistant.requestRef` 配对，按消息 ID 合并流。匹配 `tool_use.id` 与 `tool_result.tool_use_id`。识别 `AskUserQuestion`、`ExitPlanMode`、用户做出的 `permissionDecision` 和 `system.api_error.retryInMs`。 | 仅有人工决策结果而无准确批准时刻时，保守舍弃该工具区间并标记估算。配置自动放行不代表人工等待。旧日志缺少请求引用时只保留流式片段和短间隔估算。 |
+| Antigravity | 按 `USER_INPUT` 分段。校验 SQLite `steps.metadata` 与 Token 数，使用创建、首字、完成时间。对齐 `PLANNER_RESPONSE.tool_calls` 与后续 `GENERIC` 步骤，分开推理和工具时间。`ask_question` 等待至后续规划恢复。 | JSONL 通常只有创建时间，工具按步骤顺序对应，缺少独立授权时间。仅最新分段允许用近邻 Stop 时钟估算。继续执行或尚未空闲时延后结算。 |
+| Pi | `message.role=user` 分段。使用助手的请求 `durationMs` 或消息时间至写入时间。按 `toolCall.id` 和 `toolResult.toolCallId` 配对，优先使用结果的独立 `durationMs`。 | 扩展可自定义交互工具。识别 `ask_user`、`ask_question`、`request_user_input`、`request_permission`，普通工具内部未记录的审批无法拆分。 |
+| OpenCode | 按用户消息分段。读取 v1 `message` 和 v2 `session_message` 的 `time.created/streamed/completed`，以及 v1 `part` 或内嵌工具的 `callID`、`state.time.start/end`。助手耗时截止到首次工具派发。`question` 只暂停自身分支。 | `idle` 标记自然结束，不补齐工作时间。只有消息而缺少工具记录时，无法识别消息内部的隐式权限等待。 |
+| OpenClaw（`openclaw`） | 实时插件通过 `model_call_started/ended` 记录单次调用延迟与 TTFT，通过 `before_tool_call/after_tool_call` 按调用 ID 记录自主工具执行并仅暂停对应分支的人工等待工具（`ask_user`、`request_permission`、`request_approval`、`exit_plan_mode` 等）；`agent_end` 优先按每条助手消息汇总并与 `completedTurn.entryId` 对齐。历史 `sync` 读取持久化 SQLite `transcript_events` / 旧版 JSONL 活跃分支并复用同一套 `TurnActivity` 规则与 ID 口径。 | 无消息明细时（如隐私模式或旧版宿主），`llm_output` 最多上报一条 `turn_summary` / `last_call_only` 记录且多调用轮次不伪造单请求耗时；仅存在 `session_windows` 摘要而无 `transcript_events` 时跳过补录，避免编造明细或不稳定 ID；`incognito-openclaw-agent.sqlite` 严禁读取。 |
+| DeepSeek Harness（`deepseek-harness`） | 仅历史同步。v4 按 `turn/start` 和 `turn/end` 分段。对 `assistant/message`、`assistant/attempt` 的 `stream` 读取 `time` 或 `time0` 加累计 `dt`。按 `retryId` 配对 `llm/retry` 和 `llm/retry-started`，退避时长以调度延迟为上限。按 `callId` 和 `message.toolCallId` 配对 `tool/call` 和 `tool/result`，按审批 ID 关联 `approval/asked` 和 `approval/decided`。同轮本会话的 `job/settled` 使用 `startedAt` 和 `finishedAt`。`compaction/start` 到 `compaction/summary` 计入请求，至 `compaction/end` 计入轮次。 | `ask_user_question` 和 `exit_plan_mode` 视为等待用户。审批缺少调用 ID 时保守暂停所有分支。工具内未记录的等待无法拆分。`step/start` 不代表请求发出时间，不上报 TTFT。只有开头 `block-start` 时，至本次结算的短间隔仅可用于估算 Turn。 |
 
-### 2.3 Codex（CLI / App）适配器实现细节
+DeepSeek 每个逻辑轮次只上报一条记录，超过 500 个请求也不拆分。保留旧首段的 `-0` 后缀及基于会话和事件序号的请求 ID。同一设备重放已完整入库的旧轮次时，首段键命中后整轮跳过，已有分段保持原状。若旧分段仅部分入库，重放无法自动补齐或去重，详见 [DeepSeek 同步说明](../packages/harness-deepseek/README.md)。
 
-代码位置：
-- `packages/harness-codex/src/rollout-parser.ts`
-- `packages/harness-codex/src/adapter.ts`
+### 2.4 摄取边界与兼容性
 
-1. **Turn 运行时长**：优先使用 rollout 中 `event_msg:task_complete` 或 `event_msg:turn_aborted` 携带的精确 `duration_ms`（及 `time_to_first_token_ms`）。当缺失时，仅在同一 Turn 边界内计算 `endedAt - startedAt`，且受 `30 分钟`（`MAX_FALLBACK_DURATION_MS`）封顶；若仅实时 `Stop`/`SubagentStop`/`SessionEnd` hook 提供了可靠结束时钟且满足 `0 <= delta <= 30 分钟` 方可采纳，历史扫描无可靠结束时间时记 `0`。
-2. **单条请求耗时**：当 Turn 内仅有 1 条请求且 Turn 拥有精确 `duration_ms` 时继承该值（及 `ttftMs`）；多请求场景下仅使用同一 Turn 内的相邻时间戳差值且受 30 分钟上限约束，不跨 Turn 边界，缺失时记 `0`。
-
-### 2.4 Pi 适配器实现细节
-
-代码位置：
-- `packages/harness-pi/src/session-parser.ts`
-- `packages/harness-pi/src/adapter.ts`
-
-1. **单条请求耗时**：优先采纳 `assistant` 消息自带的精确 `message.durationMs`；旧版会话未记录 `durationMs` 时，回退计算 `Date.parse(entry.timestamp) - message.timestamp`（即写入完成时间减消息开始时间），仅在 `0 < delta <= 30 分钟` 内采纳，否则记 `0`。
-2. **Turn 运行时长**：当 Turn 内请求耗时可靠时优先计算同 Turn 内的起止跨度（若超过 30 分钟则回退为有效请求耗时之和）；无可靠结束时间时记 `0`，不跨用户 Turn 边界。
-
-### 2.5 OpenCode 适配器实现细节
-
-代码位置：
-- `packages/harness-opencode/src/db-reader.ts`
-- `packages/harness-opencode/src/session-parser.ts`
-
-1. **单条请求耗时与 TTFT**：优先使用 `session_message`（v2）或 `message`（v1）中精确的 `time.completed - time.created` 作为 `durationMs`，并以 `time.streamed - time.created` 计算 `ttftMs`（均受 `0 < delta <= 30 分钟` 合理性校验；无 `completed` 时间戳记 `0`）。
-2. **Turn 运行时长**：以同一 Turn 内所有助手请求的最早 `created` 到最晚 `completed`（或同 Turn `idle` 边界）计算，超过 30 分钟时回退为有效请求耗时之和；无可靠完成时间时记 `0`。
+- `POST /api/v1/ingest/turns`、`POST /api/v1/ingest/turns/batch`、`/api/v1/ws/ingest` 的 `turns` 消息共用 VineJS 规则和 `TelemetryIngestService`。在计算 Request 的 `occurredAt` 前逐字段校验。合法的非负安全整数可超过 int32。单个观测的物理上限为 366 天（`31_622_400_000 ms`），不限制 Turn 的自然跨度。
+- 负数、小数、非有限数、超出安全范围或物理上限等异常时长分别降级。Turn 记为 `0 / unknown`，Request 记为 `0`，异常 TTFT 记为 `null`。同一轮只发一条 `telemetry.timing_degraded` 警告，记录设备、Turn、宿主及各异常计数。正常字段、Token、计费、计数、批次事务和幂等键均保留。
+- `sequence` 仍是 int32，取值 `0..2147483647`。`httpStatus` 限定在 `100..599`，请求计数由服务端根据有大小限制的报文计算，用户和组织 ID 来自认证上下文。无效序号、Token 或身份仍按原规则拒绝。
+- 先执行迁移 `1768620780000_widen_telemetry_timing`，再部署 API 和所有重算 Worker，最后启用新采集端。三个时长列改为 `BIGINT`，`telemetry_turns.duration_source` 为可空 `varchar(16)`，历史行保持 `NULL`。不重算历史工作时长。PostgreSQL 的列扩宽可能锁表并物理重写表，须预留维护窗口和磁盘空间。降级前须检查是否已有超出 int32 的值。Lucid 明确排除了两张明细表，生成的模型文件不包含这些列。
 
 ---
 
@@ -105,7 +94,7 @@ Antigravity 的 `transcript.jsonl` 仅记录每个 step 的 `created_at`（不�
   - `avg_turn_duration_ms`：`AVG(<turnDurationExpr>) FILTER (WHERE t.duration_ms > 0)`
   - `total_turn_duration_ms`：`COALESCE(SUM(<turnDurationExpr>) FILTER (WHERE t.duration_ms > 0), 0)`
   - `active_turn_duration_user_count`：`COUNT(DISTINCT t.owner_user_id) FILTER (WHERE t.duration_ms > 0)`
-- 当 `query.maxTurnDurationMs` 为正有限数时，`<turnDurationExpr>` 翻译为 `LEAST(t.duration_ms, ?)`，否则为 `t.duration_ms`。
+- 指定正值 `maxTurnDurationMs` 时统一使用 `CASE WHEN t.duration_source IN ('native', 'derived') THEN t.duration_ms ELSE LEAST(t.duration_ms, ?) END`。不指定时保留原始值。摘要、趋势、分组、明细混读与重算使用同一表达式。按轮结束时间归桶，即使该桶没有请求也保留开启时长统计的时间点。
 - 当 `queryBreakdown` 传入 `includeTurnDuration: true` 时：单维度 `harness` 直接按 `telemetry_turns.harness` 分组求均值；其余单维度（`model`、`reasoningEffort` 等）及二维组合（如 `harness × model`）通过 `telemetry_requests` 去重 Turn 键与 `telemetry_turns` 关联后按单键或组合键求可靠轮均耗时。
 
 ### 3.3 未来 Apache Doris 驱动对齐要求
@@ -113,8 +102,8 @@ Antigravity 的 `transcript.jsonl` 仅记录每个 step 的 `created_at`（不�
 代码位置：`apps/api/app/telemetry/drivers/doris/doris_telemetry_store.ts`
 
 实现 Doris `querySummary` 与 `queryBreakdown` 时必须保持与 PostgreSQL 完全一致的聚合语义：
-1. 对 `avg_latency_ms`、`avg_ttft_ms`、`output_tokens_per_sec`、`avg_turn_duration_ms`、`total_turn_duration_ms` 与 `active_turn_duration_user_count` 过滤 `duration_ms > 0`（如使用 `CASE WHEN duration_ms > 0 THEN ... END` 条件聚合）。
-2. 当传入 `maxTurnDurationMs > 0` 时，在驱动内部对单条 Turn 应用 `LEAST(duration_ms, ?)` 封顶；当 `queryBreakdown` 启用 `includeTurnDuration` 时，同样排除 `duration_ms <= 0` 并应用封顶。
+1. 对 `avg_latency_ms`、`avg_ttft_ms`、`output_tokens_per_sec`、`avg_turn_duration_ms`、`total_turn_duration_ms` 与 `active_turn_duration_user_count` 过滤 `duration_ms > 0`（TTFT 单独过滤 `ttft_ms > 0`）。
+2. 当传入 `maxTurnDurationMs > 0` 时，仅对旧数据和低置信度 Turn 应用封顶；当 `queryBreakdown` 启用 `includeTurnDuration` 时，同样排除 `duration_ms <= 0` 并应用封顶。
 
 ---
 
@@ -124,8 +113,8 @@ Antigravity 的 `transcript.jsonl` 仅记录每个 step 的 `created_at`（不�
 - 后端：`apps/api/app/services/telemetry_analytics_service.ts`（`getOrganizationOverview`）
 - 前端：`apps/web/app/components/features/console/OrganizationOverviewKpiGrid.vue`、`apps/web/app/lib/telemetry-format.ts`
 
-1. **单 Turn 30 分钟封顶**：组织总览查询今日与昨日同期摘要时统一传入 `maxTurnDurationMs = 30 * 60 * 1000`（`MAX_OVERVIEW_TURN_DURATION_MS`），用于防御休眠、锁屏、审批等待导致的长尾离群值，同时对历史已入库的偏大脏数据兜底。
-2. **多会话并发允许超过 24 小时**：封顶施加在**单个 Turn** 上，而非每人每日总时长；成员并行运行多个会话或子代理时，累计人均时长可以合法超过 24 小时（`86,400 s`），前端格式化按毫秒、秒、分钟、小时与天自动进位展示（如 `1d 4h`、`18h 15m`）。
+1. **低置信度单 Turn 30 分钟封顶**：组织总览查询今日与昨日同期摘要时统一传入 `maxTurnDurationMs = 30 * 60 * 1000`（`MAX_OVERVIEW_TURN_DURATION_MS`），用于防御休眠、锁屏、审批等待导致的长尾离群值，同时对历史已入库的偏大脏数据兜底。
+2. **多会话并发允许超过 24 小时**：封顶施加在**单个低置信度 Turn** 上，而非每人每日总时长；成员并行运行多个会话或子代理时，累计人均时长可以合法超过 24 小时（`86,400 s`），前端格式化按毫秒、秒、分钟、小时与天自动进位展示（如 `1d 4h`、`18h 15m`）。
 3. **人均计算公式**：
    - 当 `activeTurnDurationMemberCount > 0`：`Math.round(totalTurnDurationMs / activeTurnDurationMemberCount)`。
    - 当 `activeTurnDurationMemberCount === 0`：返回 `null`（不返回 `0`），界面显示 `—`，Tooltip 提示“今日暂无有效运行时长记录”。

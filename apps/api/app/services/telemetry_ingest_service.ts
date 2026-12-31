@@ -1,5 +1,8 @@
 import { inject } from '@adonisjs/core'
+import logger from '@adonisjs/core/services/logger'
+import { identityVersion, isTelemetryTiming, isWireId } from '@toktaken/shared'
 import type {
+  WireId,
   NormalizedTokenUsage,
   RequestTokenUsageInput,
   TelemetryRealtimeIngestInput,
@@ -9,10 +12,14 @@ import type {
   TelemetryTurnIngestInput,
   TelemetryTurnIngestRecord,
   TelemetryTurnIngestResponse,
-  TelemetryTurnRecord,
 } from '@toktaken/shared'
 import type { AuthenticatedDeviceContext } from '#dtos/device_dto'
-import { TelemetryPayloadValidationException } from '#exceptions/telemetry_exception'
+import {
+  ClientUpgradeRequiredException,
+  TelemetryPayloadValidationException,
+} from '#exceptions/telemetry_exception'
+import ProjectRepository from '#repositories/project_repository'
+import { aggregateTurn } from '#telemetry/aggregate_turn'
 import ModelPricingService from '#services/model_pricing_service'
 import { TelemetryStoreContract } from '#telemetry/contracts/telemetry_store_contract'
 import { RealtimeTelemetryStoreContract } from '#telemetry/realtime/realtime_store_contract'
@@ -23,21 +30,23 @@ const ISO_TIMESTAMP_PATTERN = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:
  * Application service responsible for validating, normalizing, pricing, aggregating, and
  * persisting turn-level LLM token telemetry batches reported by registered devices.
  *
- * Depends strictly on `TelemetryStoreContract` and `ModelPricingService`, making it
- * completely agnostic to whether events are persisted into PostgreSQL/TimescaleDB or Apache Doris.
+ * The telemetry driver reports committed requests for realtime reconciliation.
+ * Project ownership is recorded separately in the control plane.
  */
 @inject()
 export default class TelemetryIngestService {
   constructor(
     private readonly telemetryStore: TelemetryStoreContract,
     private readonly modelPricingService: ModelPricingService,
-    private readonly realtimeStore: RealtimeTelemetryStoreContract
+    private readonly realtimeStore: RealtimeTelemetryStoreContract,
+    private readonly projects: ProjectRepository
   ) {}
 
   ingestRealtime(
     input: TelemetryRealtimeIngestInput,
     deviceContext: AuthenticatedDeviceContext
   ): number {
+    if (input.identityVersion !== identityVersion) throw new ClientUpgradeRequiredException()
     return this.realtimeStore.ingestRealtime(input, deviceContext)
   }
 
@@ -45,11 +54,8 @@ export default class TelemetryIngestService {
     input: TelemetryTurnIngestInput,
     deviceContext: AuthenticatedDeviceContext
   ): Promise<TelemetryTurnIngestResponse> {
-    const ingestedAt = new Date().toISOString()
-    const record = this.buildTurnIngestRecord(input, deviceContext, ingestedAt)
-    const response = await this.telemetryStore.ingestTurn(record)
-    this.realtimeStore.syncFromTurnRecords([record])
-    return response
+    const batch = await this.ingestTurnBatch({ turns: [input] }, deviceContext)
+    return batch.results[0]!
   }
 
   async ingestTurnBatch(
@@ -60,8 +66,27 @@ export default class TelemetryIngestService {
     const records = input.turns.map((turn) =>
       this.buildTurnIngestRecord(turn, deviceContext, ingestedAt)
     )
-    const response = await this.telemetryStore.ingestTurnBatch(records)
-    this.realtimeStore.syncFromTurnRecords(records)
+    let committed: TelemetryTurnIngestRecord[] | undefined
+    const response = await this.telemetryStore.ingestTurnBatch(records, (accepted) => {
+      committed = accepted
+    })
+    const acceptedRecords =
+      committed ?? records.filter((_, index) => !response.results[index]?.duplicate)
+    if (acceptedRecords.length > 0) {
+      this.realtimeStore.syncFromTurnRecords(acceptedRecords)
+      const projectIds = acceptedRecords.map(({ turn }) => turn.projectId).filter(isWireId)
+      // Facts are committed. A temporary directory outage must not reject usage or its pulse.
+      if (projectIds.length) {
+        try {
+          await this.projects.observe(deviceContext, projectIds)
+        } catch {
+          logger.warn(
+            { deviceId: deviceContext.deviceId },
+            'Project directory unavailable after ingest'
+          )
+        }
+      }
+    }
     return response
   }
 
@@ -70,35 +95,33 @@ export default class TelemetryIngestService {
     deviceContext: AuthenticatedDeviceContext,
     ingestedAt: string
   ): TelemetryTurnIngestRecord {
+    if (input.identityVersion !== identityVersion) throw new ClientUpgradeRequiredException()
     const endedAt = parseIsoTimestamp(input.endedAt, 'endedAt')
     const turnStartedAt = input.startedAt ? parseIsoTimestamp(input.startedAt, 'startedAt') : null
 
     const harness = input.harness.trim()
     const harnessVersion = normalizeOptionalString(input.harnessVersion)
-    const projectKey = normalizeOptionalString(input.projectKey)
+    const projectId = (input.projectId ?? null) as WireId | null
     const parentTurnId = normalizeOptionalString(input.parentTurnId)
 
+    const invalidTurnDuration = !isTelemetryTiming(input.durationMs)
+    let invalidRequestDurations = 0
+    let invalidTtfts = 0
     const seenRequestIds = new Set<string>()
     const normalizedRequests: TelemetryRequestRecord[] = []
 
-    let turnInputTokens = 0
-    let turnOutputTokens = 0
-    let turnCacheReadTokens = 0
-    let turnCacheWriteTokens = 0
-    let turnReasoningTokens = 0
-    let turnTotalTokens = 0
-    let turnCostNanoUsd = 0
-    let turnCacheSavingsNanoUsd = 0
-    let errorRequestCount = 0
-    const turnCacheWriteByTtl: Record<string, number> = {}
-
     for (const [index, req] of input.requests.entries()) {
       const sequence = req.sequence ?? index
-      const requestId = req.requestId?.trim() || `${input.turnId}:${sequence}`
+      const requestId = req.requestId
+      if (!isWireId(requestId)) {
+        throw new TelemetryPayloadValidationException(
+          `requests[${index}].requestId must be a wire ID.`
+        )
+      }
 
       if (seenRequestIds.has(requestId)) {
         throw new TelemetryPayloadValidationException(
-          `Duplicate requestId "${requestId}" within turn "${input.turnId}".`
+          `requests[${index}].requestId duplicates an earlier request in this turn.`
         )
       }
       seenRequestIds.add(requestId)
@@ -106,49 +129,33 @@ export default class TelemetryIngestService {
       const requestStartedAt = req.startedAt
         ? parseIsoTimestamp(req.startedAt, `requests[${index}].startedAt`)
         : null
+      const durationMs = isTelemetryTiming(req.durationMs) ? req.durationMs : 0
+      const ttftMs = isTelemetryTiming(req.ttftMs) ? req.ttftMs : null
+      if (durationMs !== req.durationMs) invalidRequestDurations++
+      if (req.ttftMs !== null && req.ttftMs !== undefined && ttftMs === null) invalidTtfts++
       const requestOccurredAt = requestStartedAt
-        ? new Date(Date.parse(requestStartedAt) + req.durationMs).toISOString()
+        ? new Date(Date.parse(requestStartedAt) + durationMs).toISOString()
         : endedAt
 
       const model = req.model.trim()
-      const normalizedUsage = normalizeRequestUsage(req.usage, requestId)
+      const normalizedUsage = normalizeRequestUsage(req.usage, index)
       const { costNanoUsd, cacheSavingsNanoUsd } = this.modelPricingService.estimateUsageCostNano(
         model,
         normalizedUsage
       )
       const requestStatus = req.status ?? 'ok'
-      if (requestStatus !== 'ok') {
-        errorRequestCount += 1
-      }
-
-      turnInputTokens += normalizedUsage.inputTokens
-      turnOutputTokens += normalizedUsage.outputTokens
-      turnCacheReadTokens += normalizedUsage.cacheReadTokens
-      turnCacheWriteTokens += normalizedUsage.cacheWriteTokens
-      turnReasoningTokens += normalizedUsage.reasoningTokens
-      turnTotalTokens += normalizedUsage.totalTokens
-      turnCostNanoUsd += costNanoUsd
-      turnCacheSavingsNanoUsd += cacheSavingsNanoUsd
-
-      for (const [ttlKey, tokens] of Object.entries(normalizedUsage.cacheWriteByTtl)) {
-        turnCacheWriteByTtl[ttlKey] = (turnCacheWriteByTtl[ttlKey] ?? 0) + tokens
-      }
-
       normalizedRequests.push({
         occurredAt: requestOccurredAt,
         ingestedAt,
         deviceId: deviceContext.deviceId,
         ownerUserId: deviceContext.ownerUserId,
-        organizationId: deviceContext.organizationId,
-        scopeType: deviceContext.scopeType,
-        scopeId: deviceContext.scopeId,
         sessionId: input.sessionId,
         turnId: input.turnId,
         requestId,
         sequence,
         harness,
         harnessVersion,
-        projectKey,
+        projectId,
         provider: normalizeOptionalString(req.provider),
         model,
         type: req.type,
@@ -160,8 +167,8 @@ export default class TelemetryIngestService {
         stopReason: req.stopReason ?? null,
         streaming: req.streaming ?? null,
         startedAt: requestStartedAt,
-        ttftMs: req.ttftMs ?? null,
-        durationMs: req.durationMs,
+        ttftMs,
+        durationMs,
         usage: normalizedUsage,
         costNanoUsd,
         cacheSavingsNanoUsd,
@@ -169,39 +176,43 @@ export default class TelemetryIngestService {
       })
     }
 
-    const turnRecord: TelemetryTurnRecord = {
-      occurredAt: endedAt,
-      ingestedAt,
-      deviceId: deviceContext.deviceId,
-      ownerUserId: deviceContext.ownerUserId,
-      organizationId: deviceContext.organizationId,
-      scopeType: deviceContext.scopeType,
-      scopeId: deviceContext.scopeId,
-      sessionId: input.sessionId,
-      turnId: input.turnId,
-      parentTurnId,
-      harness,
-      harnessVersion,
-      projectKey,
-      status: input.status ?? 'completed',
-      startedAt: turnStartedAt,
-      endedAt,
-      durationMs: input.durationMs,
-      requestCount: normalizedRequests.length,
-      errorRequestCount,
-      usage: {
-        inputTokens: turnInputTokens,
-        outputTokens: turnOutputTokens,
-        cacheReadTokens: turnCacheReadTokens,
-        cacheWriteTokens: turnCacheWriteTokens,
-        cacheWriteByTtl: turnCacheWriteByTtl,
-        reasoningTokens: turnReasoningTokens,
-        totalTokens: turnTotalTokens,
-      },
-      costNanoUsd: turnCostNanoUsd,
-      cacheSavingsNanoUsd: turnCacheSavingsNanoUsd,
-      tags: input.tags ? { ...input.tags } : null,
+    if (invalidTurnDuration || invalidRequestDurations || invalidTtfts) {
+      logger.warn(
+        {
+          event: 'telemetry.timing_degraded',
+          deviceId: deviceContext.deviceId,
+          invalidTurnDuration,
+          invalidRequestDurations,
+          invalidTtfts,
+        },
+        'Discarded invalid telemetry timings'
+      )
     }
+
+    const turnRecord = aggregateTurn(
+      {
+        occurredAt: endedAt,
+        ingestedAt,
+        deviceId: deviceContext.deviceId,
+        ownerUserId: deviceContext.ownerUserId,
+        sessionId: input.sessionId,
+        turnId: input.turnId,
+        parentTurnId,
+        harness,
+        harnessVersion,
+        projectId,
+        status: input.status ?? 'completed',
+        startedAt: turnStartedAt,
+        endedAt,
+        durationMs: invalidTurnDuration ? 0 : input.durationMs,
+        durationSource:
+          invalidTurnDuration || (input.durationMs === 0 && input.durationSource)
+            ? 'unknown'
+            : (input.durationSource ?? null),
+        tags: input.tags ? { ...input.tags } : null,
+      },
+      normalizedRequests
+    )
 
     return {
       turn: turnRecord,
@@ -210,10 +221,7 @@ export default class TelemetryIngestService {
   }
 }
 
-function normalizeRequestUsage(
-  usage: RequestTokenUsageInput,
-  requestId: string
-): NormalizedTokenUsage {
+function normalizeRequestUsage(usage: RequestTokenUsageInput, index: number): NormalizedTokenUsage {
   const inputTokens = usage.inputTokens
   const outputTokens = usage.outputTokens
   const cacheReadTokens = usage.cacheReadTokens ?? 0
@@ -221,7 +229,7 @@ function normalizeRequestUsage(
 
   if (reasoningTokens > outputTokens) {
     throw new TelemetryPayloadValidationException(
-      `Request "${requestId}" reasoningTokens (${reasoningTokens}) cannot exceed outputTokens (${outputTokens}).`
+      `requests[${index}].usage reasoningTokens cannot exceed outputTokens.`
     )
   }
 
@@ -232,7 +240,7 @@ function normalizeRequestUsage(
   for (const tier of usage.cacheWriteTiers ?? []) {
     if (seenTtls.has(tier.ttlSeconds)) {
       throw new TelemetryPayloadValidationException(
-        `Request "${requestId}" contains duplicate cacheWriteTiers ttlSeconds (${tier.ttlSeconds}).`
+        `requests[${index}].usage contains duplicate cacheWriteTiers ttlSeconds.`
       )
     }
     seenTtls.add(tier.ttlSeconds)
@@ -248,7 +256,7 @@ function normalizeRequestUsage(
   } else {
     if (tierSum > usage.cacheWriteTokens) {
       throw new TelemetryPayloadValidationException(
-        `Request "${requestId}" cacheWriteTiers sum (${tierSum}) exceeds cacheWriteTokens (${usage.cacheWriteTokens}).`
+        `requests[${index}].usage cacheWriteTiers sum exceeds cacheWriteTokens.`
       )
     }
     cacheWriteTokens = usage.cacheWriteTokens

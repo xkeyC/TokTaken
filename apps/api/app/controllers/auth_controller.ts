@@ -30,9 +30,9 @@ export default class AuthController {
   }
 
   async logout({ auth, serialize }: HttpContext) {
-    if (await auth.use('web').check()) {
-      await auth.use('web').logout()
-    }
+    const guard = auth.use('web')
+    await guard.check()
+    await guard.logout()
 
     const payload: AuthLogoutResponse = { loggedOut: true }
     return serialize(payload)

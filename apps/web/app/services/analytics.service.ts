@@ -13,10 +13,13 @@ import type {
   OverviewRealtimeResponse,
   OverviewTrendQueryParams,
   OverviewTrendResponse,
+  PersonalAnalyticsDashboardResponse,
+  PersonalAnalyticsQueryParams,
   PersonalModelsToolsQueryParams,
   PersonalModelsToolsResponse,
   PersonalOverviewDashboardResponse,
 } from '@toktaken/shared'
+import { isWireId } from '@toktaken/shared'
 import { useApiClient } from '~/lib/api-client'
 
 /**
@@ -225,6 +228,26 @@ export const analyticsService = {
 
     const response = await client<ApiSuccessResponse<PersonalModelsToolsResponse>>(
       '/api/v1/analytics/models-tools/personal',
+      { query }
+    )
+    return response.data
+  },
+
+  async fetchPersonalAnalytics(
+    params: PersonalAnalyticsQueryParams = {}
+  ): Promise<PersonalAnalyticsDashboardResponse> {
+    const client = useApiClient()
+    const query: Record<string, string> = {}
+    if (params.range) query.range = params.range
+    if (params.bucket) query.bucket = params.bucket
+    if (params.projectId && isWireId(params.projectId)) query.projectId = params.projectId
+    if (params.deviceId) query.deviceId = params.deviceId
+    if (params.harness) query.harness = params.harness
+    if (params.model) query.model = params.model
+    if (params.requestType) query.requestType = params.requestType
+
+    const response = await client<ApiSuccessResponse<PersonalAnalyticsDashboardResponse>>(
+      '/api/v1/analytics/personal',
       { query }
     )
     return response.data

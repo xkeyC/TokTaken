@@ -1,3 +1,10 @@
+import ProjectRepository from '#repositories/project_repository'
+import { wire } from '#tests/helpers/wire'
+import { gzipSync } from 'node:zlib'
+import { HttpContextFactory } from '@adonisjs/core/factories/http'
+import router from '@adonisjs/core/services/router'
+import BodyParserMiddleware, { parseTurnBody } from '#middleware/body_parser_middleware'
+import { ingestTurnBatchValidator, ingestTurnValidator } from '#validators/telemetry'
 import { test } from '@japa/runner'
 import type { TelemetryConfig } from '#config/telemetry'
 import type { AuthenticatedDeviceContext } from '#dtos/device_dto'
@@ -10,6 +17,8 @@ import TelemetryIngestService from '#services/telemetry_ingest_service'
 import { TelemetryStoreContract } from '#telemetry/contracts/telemetry_store_contract'
 import MemoryRealtimeTelemetryStore from '#telemetry/realtime/memory_realtime_store'
 import TelemetryManager from '#telemetry/telemetry_manager'
+import DorisTelemetryStore from '#telemetry/drivers/doris/doris_telemetry_store'
+import TelemetryProvider from '#providers/telemetry_provider'
 import type {
   HealthDependencyStatus,
   TelemetryBreakdownItem,
@@ -152,6 +161,7 @@ class InMemoryTelemetryStore extends TelemetryStoreContract {
 
 const sampleConfig: TelemetryConfig = {
   default: 'postgres',
+  realtime: { seedPageSize: 1_000, dashboardMaxBufferedBytes: 1_048_576 },
   drivers: {
     postgres: {
       connection: 'pg',
@@ -198,26 +208,97 @@ test.group('Pluggable TelemetryManager & TelemetryIngestService', () => {
     assert.throws(() => manager.use('clickhouse'), TelemetryDriverNotFoundException)
   })
 
+  test('validates a compressed long turn and counts every request once across batch retries', async ({
+    assert,
+  }) => {
+    const store = new InMemoryTelemetryStore()
+    const pricing = new ModelPricingService()
+    const realtime = new MemoryRealtimeTelemetryStore(pricing, { sweepIntervalMs: 0 })
+    const service = new TelemetryIngestService(store, pricing, realtime, new ProjectRepository())
+    const count = 6000
+    const payload = {
+      identityVersion: 2,
+      sessionId: wire('session'),
+      turnId: wire('turn'),
+      harness: 'codex-cli',
+      endedAt: '2026-12-24T04:00:10.000Z',
+      durationMs: 12345,
+      requests: Array.from({ length: count }, (_, sequence) => ({
+        requestId: wire(`req-${sequence}`),
+        sequence,
+        model: 'gpt-5',
+        type: 'main',
+        durationMs: 10,
+        usage: {
+          inputTokens: 10,
+          outputTokens: 2,
+          cacheReadTokens: 8,
+          reasoningTokens: 1,
+          cacheWriteTokens: 0,
+        },
+      })),
+    }
+    const json = JSON.stringify(payload)
+    assert.isAbove(Buffer.byteLength(json), 1024 * 1024)
+    const body = gzipSync(json)
+    const ctx = new HttpContextFactory().merge({ method: 'POST' }).create()
+    router.commit()
+    ctx.route = router.findOrFail('ingest.turns.store')
+    const req = ctx.request.request
+    req.headers = {
+      'content-type': 'application/json',
+      'content-encoding': 'gzip',
+      'content-length': String(body.length),
+    }
+    req.push(body)
+    req.push(null)
+    await new BodyParserMiddleware().handle(ctx, async () => {
+      assert.isUndefined(ctx.request.bodyType)
+      ctx.authenticatedDevice = sampleDeviceContext
+      await parseTurnBody(ctx, async () => {})
+    })
+    const validated = await ingestTurnValidator.validate(ctx.request.body())
+    const response = await service.ingestTurn(validated, sampleDeviceContext)
+    assert.equal(response.acceptedRequests, count)
+    const retry = await ingestTurnBatchValidator.validate({ turns: [payload] })
+    const duplicate = await service.ingestTurnBatch(retry, sampleDeviceContext)
+    assert.equal(duplicate.duplicateTurns, 1)
+    assert.equal(duplicate.acceptedRequests, 0)
+    assert.lengthOf(store.ingestedTurns, 1)
+    const { turn, requests } = store.ingestedTurns[0]!
+    assert.equal(turn.requestCount, count)
+    assert.equal(turn.durationMs, payload.durationMs)
+    assert.equal(turn.usage.totalTokens, count * 20)
+    assert.equal(turn.usage.reasoningTokens, count)
+    assert.equal(requests.at(-1)?.requestId, wire('req-5999'))
+    assert.equal(turn.costNanoUsd, requests[0]!.costNanoUsd * count)
+  })
+
   test('normalizes multi-request turn, merges Anthropic TTL tiers, derives cacheWriteTokens, and does not double-count reasoningTokens', async ({
     assert,
   }) => {
     const store = new InMemoryTelemetryStore()
     const pricing = new ModelPricingService()
     const realtimeStore = new MemoryRealtimeTelemetryStore(pricing, { sweepIntervalMs: 0 })
-    const service = new TelemetryIngestService(store, pricing, realtimeStore)
+    const service = new TelemetryIngestService(
+      store,
+      pricing,
+      realtimeStore,
+      new ProjectRepository()
+    )
 
     const payload: TelemetryTurnIngestInput = {
-      sessionId: 'sess-001',
-      turnId: 'turn-001',
+      identityVersion: 2,
+      sessionId: wire('sess-001'),
+      turnId: wire('turn-001'),
       harness: 'claude-code',
       harnessVersion: '2.1.0',
-      projectKey: 'toktaken',
       startedAt: '2026-12-24T12:00:00+08:00',
       endedAt: '2026-12-24T12:00:10+08:00',
       durationMs: 10000,
       requests: [
         {
-          requestId: 'req-main',
+          requestId: wire('req-main'),
           sequence: 0,
           provider: 'anthropic',
           model: 'claude-sonnet-4-6',
@@ -241,7 +322,7 @@ test.group('Pluggable TelemetryManager & TelemetryIngestService', () => {
           },
         },
         {
-          // requestId & sequence omitted -> defaults to turn-001:1 and sequence 1
+          requestId: wire('req-2'),
           provider: 'anthropic',
           model: 'claude-haiku-4-5',
           type: 'subagent',
@@ -265,8 +346,8 @@ test.group('Pluggable TelemetryManager & TelemetryIngestService', () => {
 
     const response = await service.ingestTurn(payload, sampleDeviceContext)
 
-    assert.equal(response.turnId, 'turn-001')
-    assert.equal(response.sessionId, 'sess-001')
+    assert.equal(response.turnId, wire('turn-001'))
+    assert.equal(response.sessionId, wire('sess-001'))
     assert.equal(response.deviceId, sampleDeviceContext.deviceId)
     assert.equal(response.acceptedRequests, 2)
     assert.isFalse(response.duplicate)
@@ -294,7 +375,7 @@ test.group('Pluggable TelemetryManager & TelemetryIngestService', () => {
     // savings: 8000 * (3000 - 300) = 21_600_000 nano-USD
     assert.equal(persisted.requests[0]?.costNanoUsd, 23_625_000)
     assert.equal(persisted.requests[0]?.cacheSavingsNanoUsd, 21_600_000)
-    assert.equal(persisted.requests[1]?.requestId, 'turn-001:1')
+    assert.equal(persisted.requests[1]?.requestId, wire('req-2'))
     assert.equal(persisted.requests[1]?.sequence, 1)
     assert.equal(persisted.requests[1]?.reasoningEffort, 'medium')
     assert.equal(persisted.requests[1]?.usage.totalTokens, 800)
@@ -311,17 +392,23 @@ test.group('Pluggable TelemetryManager & TelemetryIngestService', () => {
     const store = new InMemoryTelemetryStore()
     const pricing = new ModelPricingService()
     const realtimeStore = new MemoryRealtimeTelemetryStore(pricing, { sweepIntervalMs: 0 })
-    const service = new TelemetryIngestService(store, pricing, realtimeStore)
+    const service = new TelemetryIngestService(
+      store,
+      pricing,
+      realtimeStore,
+      new ProjectRepository()
+    )
 
     const baseInput = (): TelemetryTurnIngestInput => ({
-      sessionId: 'sess-err',
-      turnId: 'turn-err',
+      identityVersion: 2,
+      sessionId: wire('sess-err'),
+      turnId: wire('turn-err'),
       harness: 'codex',
       endedAt: '2026-12-24T12:00:00.000Z',
       durationMs: 1000,
       requests: [
         {
-          requestId: 'req-1',
+          requestId: wire('req-1'),
           model: 'gpt-5',
           type: 'main',
           durationMs: 1000,
@@ -367,7 +454,7 @@ test.group('Pluggable TelemetryManager & TelemetryIngestService', () => {
     // 4. duplicate requestId within same turn
     const dupReqId = baseInput()
     dupReqId.requests.push({
-      requestId: 'req-1',
+      requestId: wire('req-1'),
       model: 'gpt-5',
       type: 'compact',
       durationMs: 200,
@@ -385,5 +472,153 @@ test.group('Pluggable TelemetryManager & TelemetryIngestService', () => {
       () => service.ingestTurn(badTimestamp, sampleDeviceContext),
       TelemetryPayloadValidationException
     )
+  })
+
+  test('skips realtime sync on duplicate turn replays and rejects missing request IDs', async ({
+    assert,
+  }) => {
+    const store = new InMemoryTelemetryStore()
+    const pricing = new ModelPricingService()
+    const realtimeStore = new MemoryRealtimeTelemetryStore(pricing, { sweepIntervalMs: 0 })
+    const service = new TelemetryIngestService(
+      store,
+      pricing,
+      realtimeStore,
+      new ProjectRepository()
+    )
+
+    const nowIso = new Date().toISOString()
+    const maxTurnId = wire('turn')
+    const firstInput: TelemetryTurnIngestInput = {
+      identityVersion: 2,
+      sessionId: wire('sess-fallback-id'),
+      turnId: maxTurnId,
+      harness: 'codex',
+      endedAt: nowIso,
+      durationMs: 1200,
+      requests: [
+        {
+          model: 'gpt-5',
+          type: 'main',
+          durationMs: 600,
+          usage: { inputTokens: 200, outputTokens: 50 },
+        },
+        {
+          model: 'gpt-5',
+          type: 'subagent',
+          durationMs: 600,
+          usage: { inputTokens: 100, outputTokens: 25 },
+        },
+      ],
+    }
+
+    await assert.rejects(
+      () => service.ingestTurn(firstInput, sampleDeviceContext),
+      TelemetryPayloadValidationException
+    )
+    firstInput.requests[0]!.requestId = wire('first')
+    firstInput.requests[1]!.requestId = wire('second')
+    const firstRes = await service.ingestTurn(firstInput, sampleDeviceContext)
+    assert.isFalse(firstRes.duplicate)
+    assert.lengthOf(store.ingestedTurns, 1)
+    const [req0, req1] = store.ingestedTurns[0]!.requests
+    assert.equal(req0!.requestId.length, 32)
+    assert.equal(req1!.requestId.length, 32)
+    assert.notEqual(req0!.requestId, req1!.requestId)
+    assert.equal(req0!.requestId, wire('first'))
+
+    // Deterministic across re-builds
+    const rebuilt = service.buildTurnIngestRecord(firstInput, sampleDeviceContext, nowIso)
+    assert.equal(rebuilt.requests[0]!.requestId, req0!.requestId)
+    assert.equal(rebuilt.requests[1]!.requestId, req1!.requestId)
+
+    // Realtime has initial 375 tokens
+    const beforeDup = realtimeStore.buildPersonalSnapshot(sampleDeviceContext.ownerUserId, [])
+    assert.equal(beforeDup.totals.totalTokens, 375)
+
+    // Replay same turnId with altered tokens -> store marks duplicate -> realtime MUST NOT mutate
+    const tamperedReplay: TelemetryTurnIngestInput = {
+      ...firstInput,
+      requests: [
+        {
+          requestId: req0!.requestId,
+          model: 'gpt-5',
+          type: 'main',
+          durationMs: 600,
+          usage: { inputTokens: 999_999, outputTokens: 1 },
+        },
+      ],
+    }
+    const dupSingle = await service.ingestTurn(tamperedReplay, sampleDeviceContext)
+    assert.isTrue(dupSingle.duplicate)
+    assert.equal(
+      realtimeStore.buildPersonalSnapshot(sampleDeviceContext.ownerUserId, []).totals.totalTokens,
+      375
+    )
+
+    // Batch with 1 duplicate + 1 fresh turn -> ONLY the fresh turn syncs to realtime
+    const freshTurn: TelemetryTurnIngestInput = {
+      identityVersion: 2,
+      sessionId: wire('sess-fallback-id'),
+      turnId: wire('fresh-turn-2'),
+      harness: 'codex',
+      endedAt: nowIso,
+      durationMs: 400,
+      requests: [
+        {
+          requestId: wire('req-fresh-2'),
+          model: 'gpt-5',
+          type: 'main',
+          durationMs: 400,
+          usage: { inputTokens: 100, outputTokens: 25 },
+        },
+      ],
+    }
+    const batchRes = await service.ingestTurnBatch(
+      { turns: [tamperedReplay, freshTurn] },
+      sampleDeviceContext
+    )
+    assert.equal(batchRes.duplicateTurns, 1)
+    assert.equal(batchRes.acceptedTurns, 1)
+    assert.equal(
+      realtimeStore.buildPersonalSnapshot(sampleDeviceContext.ownerUserId, []).totals.totalTokens,
+      500
+    )
+
+    // Validator enforces safe upper bound on token counts
+    await assert.rejects(() =>
+      ingestTurnValidator.validate({
+        ...freshTurn,
+        requests: [
+          {
+            ...freshTurn.requests[0]!,
+            usage: { inputTokens: 10_000_000_001, outputTokens: 1 },
+          },
+        ],
+      })
+    )
+  })
+
+  test('TelemetryProvider.boot fails fast when unimplemented DorisTelemetryStore skeleton is selected outside tests', async ({
+    assert,
+  }) => {
+    const dorisStore = new DorisTelemetryStore(sampleConfig.drivers.doris)
+    const fakeApp = (inTest: boolean) =>
+      ({
+        inTest,
+        getEnvironment: () => 'web',
+        container: {
+          make: async () => dorisStore,
+        },
+      }) as never
+
+    const prodProvider = new TelemetryProvider(fakeApp(false))
+    await assert.rejects(
+      () => prodProvider.boot(),
+      /TELEMETRY_STORE_DRIVER="doris" resolves to the unimplemented DorisTelemetryStore skeleton/
+    )
+
+    const testProvider = new TelemetryProvider(fakeApp(true))
+    await assert.doesNotReject(() => testProvider.boot())
   })
 })

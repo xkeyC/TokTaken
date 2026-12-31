@@ -92,10 +92,10 @@ test.group('aggregateRealtimeRankings', () => {
 
     const result = aggregateRealtimeRankings({
       points: [
-        makePoint(m1, { projectKey: '', model: 'claude-sonnet-4-6' }, 10_000),
-        makePoint(m1, { projectKey: 'unassigned', model: 'claude-sonnet-4-6' }, 20_000),
+        makePoint(m1, { projectId: '', model: 'claude-sonnet-4-6' }, 10_000),
+        makePoint(m1, { projectId: 'unassigned', model: 'claude-sonnet-4-6' }, 20_000),
       ],
-      dimension: 'projectKey',
+      dimension: 'projectId',
       modelPricingService: pricing,
       normalizeKey: normalizeProjectRankingKey,
       resolveLabel: formatProjectRankingLabel,

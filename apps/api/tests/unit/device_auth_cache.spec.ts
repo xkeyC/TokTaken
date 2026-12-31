@@ -396,7 +396,7 @@ test.group('DeviceAuthService 60s In-Memory Cache & Revocation Hooks', () => {
     realtimeStore.ingestRealtime(
       {
         harness: 'claude-code',
-        projectKey: 'toktaken',
+        projectId: 'toktaken',
         requests: [
           {
             requestId: 'req-del-1',

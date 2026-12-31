@@ -1,3 +1,4 @@
+import { LOW_CONFIDENCE_TURN_CAP_MS } from '@toktaken/shared'
 import db from '@adonisjs/lucid/services/db'
 import type { QueryClientContract, TransactionClientContract } from '@adonisjs/lucid/types/database'
 import type {
@@ -10,6 +11,7 @@ import type {
 } from '#telemetry/contracts/telemetry_store_contract'
 import {
   assertSafeTableName,
+  turnDurationSql,
   parseCacheWriteByTtl,
   toIsoString,
   toSafeNumber,
@@ -17,7 +19,7 @@ import {
 
 export const HOUR_MS = 3_600_000
 export const DAY_MS = 86_400_000
-export const CAPPED_TURN_DURATION_MS = 1_800_000
+export const CAPPED_TURN_DURATION_MS = LOW_CONFIDENCE_TURN_CAP_MS
 export const HOT_WINDOW_MS = 2 * HOUR_MS
 export const COLD_QUIET_DEBOUNCE_MS = 5_000
 
@@ -687,28 +689,21 @@ export class PostgresRollupRecomputer {
     const fromIso = options.from ? new Date(Date.parse(options.from)).toISOString() : null
     const toIso = options.to ? new Date(Date.parse(options.to)).toISOString() : null
 
-    let cursor: {
-      deviceId: string
-      sessionId: string
-      turnId: string
-      requestId: string
-    } | null = null
+    let cursor: { deviceId: string; requestId: string } | null = null
 
     let scannedRequests = 0
     let updatedRequests = 0
-    const affectedTurnKeys = new Map<
-      string,
-      { deviceId: string; sessionId: string; turnId: string }
-    >()
-    const dirtyRefs: DirtyHourBucketRef[] = []
+    const updatedTurnKeys = new Set<string>()
+    const dirtyBucketKeys = new Set<string>()
+    const affectedUserIds = new Set<number>()
 
     while (true) {
       const clauses: string[] = []
       const bindings: Array<string | number> = []
 
       if (cursor) {
-        clauses.push('(device_id, session_id, turn_id, request_id) > (?::uuid, ?, ?, ?)')
-        bindings.push(cursor.deviceId, cursor.sessionId, cursor.turnId, cursor.requestId)
+        clauses.push('(device_id, request_id) > (?::uuid, ?::uuid)')
+        bindings.push(cursor.deviceId, cursor.requestId)
       }
 
       if (fromIso) {
@@ -738,7 +733,7 @@ export class PostgresRollupRecomputer {
       const batchRes = await connection.rawQuery(
         `
         SELECT
-          device_id::text AS device_id,
+          device_id,
           session_id,
           turn_id,
           request_id,
@@ -754,7 +749,7 @@ export class PostgresRollupRecomputer {
           cache_savings_nano_usd
         FROM ${this.safeRequestsTable}
         ${whereSql}
-        ORDER BY device_id ASC, session_id ASC, turn_id ASC, request_id ASC
+        ORDER BY device_id ASC, request_id ASC
         LIMIT ?
         `,
         [...bindings, REPRICE_SCAN_CHUNK_SIZE]
@@ -769,12 +764,15 @@ export class PostgresRollupRecomputer {
 
       const updates: Array<{
         deviceId: string
-        sessionId: string
-        turnId: string
         requestId: string
         costNanoUsd: number
         cacheSavingsNanoUsd: number
       }> = []
+      const chunkAffectedTurnKeys = new Map<
+        string,
+        { deviceId: string; sessionId: string; turnId: string }
+      >()
+      const chunkDirtyRefs: DirtyHourBucketRef[] = []
 
       for (const row of rows) {
         const rawTtl =
@@ -803,20 +801,18 @@ export class PostgresRollupRecomputer {
 
           updates.push({
             deviceId,
-            sessionId,
-            turnId,
             requestId,
             costNanoUsd: nextCost,
             cacheSavingsNanoUsd: nextSavings,
           })
 
-          affectedTurnKeys.set(`${deviceId}\u0000${sessionId}\u0000${turnId}`, {
+          chunkAffectedTurnKeys.set(`${deviceId}\u0000${sessionId}\u0000${turnId}`, {
             deviceId,
             sessionId,
             turnId,
           })
 
-          dirtyRefs.push({
+          chunkDirtyRefs.push({
             ownerUserId: toSafeNumber(row.owner_user_id),
             hourBucketIso: floorToUtcHourIso(toIsoString(row.occurred_at)),
           })
@@ -828,63 +824,39 @@ export class PostgresRollupRecomputer {
         const updateBindings: Array<string | number> = []
 
         for (const upd of updates) {
-          valuePlaceholders.push('(?, ?, ?, ?, ?::bigint, ?::bigint)')
-          updateBindings.push(
-            upd.deviceId,
-            upd.sessionId,
-            upd.turnId,
-            upd.requestId,
-            upd.costNanoUsd,
-            upd.cacheSavingsNanoUsd
-          )
+          valuePlaceholders.push('(?::uuid, ?::uuid, ?::bigint, ?::bigint)')
+          updateBindings.push(upd.deviceId, upd.requestId, upd.costNanoUsd, upd.cacheSavingsNanoUsd)
         }
 
-        await connection.rawQuery(
-          `
-          UPDATE ${this.safeRequestsTable} AS r
-          SET
-            cost_nano_usd = v.cost_nano_usd,
-            cache_savings_nano_usd = v.cache_savings_nano_usd
-          FROM (
-            VALUES ${valuePlaceholders.join(', ')}
-          ) AS v(device_id_txt, session_id, turn_id, request_id, cost_nano_usd, cache_savings_nano_usd)
-          WHERE r.device_id = v.device_id_txt::uuid
-            AND r.session_id = v.session_id
-            AND r.turn_id = v.turn_id
-            AND r.request_id = v.request_id
-          `,
-          updateBindings
-        )
+        const chunkTurnTuples = Array.from(chunkAffectedTurnKeys.values())
+        const tuplePlaceholders = chunkTurnTuples
+          .map(() => '(?::uuid, ?::uuid, ?::uuid)')
+          .join(', ')
+        const tupleBindings: string[] = []
+        for (const item of chunkTurnTuples) {
+          tupleBindings.push(item.deviceId, item.sessionId, item.turnId)
+        }
 
-        updatedRequests += updates.length
-      }
+        const chunkUpdatedTurnKeys: string[] = []
+        const txDirtyRefs = [...chunkDirtyRefs]
 
-      const lastRow = rows[rows.length - 1]!
-      cursor = {
-        deviceId: String(lastRow.device_id),
-        sessionId: String(lastRow.session_id),
-        turnId: String(lastRow.turn_id),
-        requestId: String(lastRow.request_id),
-      }
-
-      if (rows.length < REPRICE_SCAN_CHUNK_SIZE) {
-        break
-      }
-    }
-
-    let updatedTurns = 0
-    let dirtyBucketsMarked = 0
-
-    if (affectedTurnKeys.size > 0) {
-      const turnTuples = Array.from(affectedTurnKeys.values())
-      await connection.transaction(async (trx) => {
-        for (let offset = 0; offset < turnTuples.length; offset += REPRICE_SCAN_CHUNK_SIZE) {
-          const chunk = turnTuples.slice(offset, offset + REPRICE_SCAN_CHUNK_SIZE)
-          const tuplePlaceholders = chunk.map(() => '(?::uuid, ?, ?)').join(', ')
-          const tupleBindings: string[] = []
-          for (const item of chunk) {
-            tupleBindings.push(item.deviceId, item.sessionId, item.turnId)
-          }
+        // Atomically update requests, recompute parent turns, and mark dirty buckets
+        // per batch so a crash mid-reprice never leaves request/turn/rollup drift.
+        await connection.transaction(async (trx) => {
+          await trx.rawQuery(
+            `
+            UPDATE ${this.safeRequestsTable} AS r
+            SET
+              cost_nano_usd = v.cost_nano_usd,
+              cache_savings_nano_usd = v.cache_savings_nano_usd
+            FROM (
+              VALUES ${valuePlaceholders.join(', ')}
+            ) AS v(device_id, request_id, cost_nano_usd, cache_savings_nano_usd)
+            WHERE r.device_id = v.device_id
+              AND r.request_id = v.request_id
+            `,
+            updateBindings
+          )
 
           const updatedTurnRows = await trx.rawQuery(
             `
@@ -913,31 +885,53 @@ export class PostgresRollupRecomputer {
             WHERE t.device_id = ts.device_id
               AND t.session_id = ts.session_id
               AND t.turn_id = ts.turn_id
-            RETURNING t.owner_user_id, t.occurred_at
+            RETURNING t.device_id::text AS device_id, t.session_id, t.turn_id, t.owner_user_id, t.occurred_at
             `,
             tupleBindings
           )
 
           const returnedTurns = (updatedTurnRows.rows ?? []) as Array<Record<string, unknown>>
-          updatedTurns += returnedTurns.length
-
           for (const tRow of returnedTurns) {
-            dirtyRefs.push({
+            chunkUpdatedTurnKeys.push(
+              `${String(tRow.device_id)}\u0000${String(tRow.session_id)}\u0000${String(tRow.turn_id)}`
+            )
+            txDirtyRefs.push({
               ownerUserId: toSafeNumber(tRow.owner_user_id),
               hourBucketIso: floorToUtcHourIso(toIsoString(tRow.occurred_at)),
             })
           }
-        }
 
-        dirtyBucketsMarked = await markDirtyHourBuckets(trx, dirtyRefs, new Date().toISOString())
-      })
+          await markDirtyHourBuckets(trx, txDirtyRefs, new Date().toISOString())
+        })
+
+        updatedRequests += updates.length
+        for (const turnKey of chunkUpdatedTurnKeys) {
+          updatedTurnKeys.add(turnKey)
+        }
+        for (const ref of txDirtyRefs) {
+          if (ref.ownerUserId > 0) {
+            dirtyBucketKeys.add(`${ref.ownerUserId}:${ref.hourBucketIso}`)
+            affectedUserIds.add(ref.ownerUserId)
+          }
+        }
+      }
+
+      const lastRow = rows[rows.length - 1]!
+      cursor = {
+        deviceId: String(lastRow.device_id),
+        requestId: String(lastRow.request_id),
+      }
+
+      if (rows.length < REPRICE_SCAN_CHUNK_SIZE) {
+        break
+      }
     }
 
+    const updatedTurns = updatedTurnKeys.size
+    const dirtyBucketsMarked = dirtyBucketKeys.size
+
     let flushedBuckets = 0
-    if (shouldFlush && dirtyBucketsMarked > 0) {
-      const affectedUserIds = Array.from(new Set(dirtyRefs.map((item) => item.ownerUserId))).filter(
-        (uid) => uid > 0
-      )
+    if (shouldFlush && affectedUserIds.size > 0) {
       for (const uid of affectedUserIds) {
         while (true) {
           const flushRes = await this.flushDirtyRollups({
@@ -1030,7 +1024,8 @@ export class PostgresRollupRecomputer {
         bucket_start,
         owner_user_id,
         device_id,
-        project_key_norm,
+        has_project,
+        project_id_norm,
         harness,
         status,
         turn_count,
@@ -1052,7 +1047,8 @@ export class PostgresRollupRecomputer {
         (date_trunc('hour', occurred_at AT TIME ZONE 'UTC') AT TIME ZONE 'UTC') AS bucket_start,
         owner_user_id,
         device_id,
-        COALESCE(NULLIF(BTRIM(project_key), ''), '') AS project_key_norm,
+        (project_id IS NOT NULL) AS has_project,
+        COALESCE(project_id, '00000000-0000-0000-0000-000000000000'::uuid) AS project_id_norm,
         harness,
         status,
         COUNT(*)::bigint AS turn_count,
@@ -1068,12 +1064,12 @@ export class PostgresRollupRecomputer {
         COALESCE(SUM(cache_savings_nano_usd), 0)::bigint AS cache_savings_nano_usd,
         COUNT(*) FILTER (WHERE duration_ms > 0)::bigint AS valid_turn_duration_count,
         COALESCE(SUM(duration_ms) FILTER (WHERE duration_ms > 0), 0)::bigint AS raw_turn_duration_sum_ms,
-        COALESCE(SUM(LEAST(duration_ms, ?)) FILTER (WHERE duration_ms > 0), 0)::bigint AS capped_30m_turn_duration_sum_ms
+        COALESCE(SUM(${turnDurationSql(true)}) FILTER (WHERE duration_ms > 0), 0)::bigint AS capped_30m_turn_duration_sum_ms
       FROM ${this.safeTurnsTable}
       WHERE owner_user_id = ?
         AND occurred_at >= ?::timestamptz
         AND occurred_at < ?::timestamptz
-      GROUP BY 1, 2, 3, 4, 5, 6
+      GROUP BY 1, 2, 3, 4, 5, 6, 7
       `,
       [CAPPED_TURN_DURATION_MS, ownerUserId, span.fromIso, span.toIso]
     )
@@ -1166,7 +1162,8 @@ export class PostgresRollupRecomputer {
           t.session_id,
           t.turn_id,
           t.harness,
-          t.duration_ms
+          t.duration_ms,
+          t.duration_source
         FROM ${this.safeTurnsTable} t
         WHERE t.owner_user_id = ?
           AND t.occurred_at >= ?::timestamptz
@@ -1181,6 +1178,7 @@ export class PostgresRollupRecomputer {
           st.turn_id,
           st.harness,
           st.duration_ms,
+          st.duration_source,
           r.model,
           COALESCE(NULLIF(BTRIM(r.reasoning_effort), ''), 'none') AS reasoning_effort_norm,
           r.request_type,
@@ -1200,6 +1198,7 @@ export class PostgresRollupRecomputer {
           turn_id,
           harness,
           duration_ms,
+          duration_source,
           'model'::varchar(24) AS dim_kind,
           model AS dim_key,
           ''::varchar(128) AS secondary_key
@@ -1213,6 +1212,7 @@ export class PostgresRollupRecomputer {
           turn_id,
           harness,
           duration_ms,
+          duration_source,
           'effort'::varchar(24) AS dim_kind,
           reasoning_effort_norm AS dim_key,
           ''::varchar(128) AS secondary_key
@@ -1226,6 +1226,7 @@ export class PostgresRollupRecomputer {
           turn_id,
           harness,
           duration_ms,
+          duration_source,
           'effort_model'::varchar(24) AS dim_kind,
           reasoning_effort_norm AS dim_key,
           model AS secondary_key
@@ -1239,6 +1240,7 @@ export class PostgresRollupRecomputer {
           turn_id,
           harness,
           duration_ms,
+          duration_source,
           'request_type'::varchar(24) AS dim_kind,
           request_type AS dim_key,
           ''::varchar(128) AS secondary_key
@@ -1252,6 +1254,7 @@ export class PostgresRollupRecomputer {
           turn_id,
           harness,
           duration_ms,
+          duration_source,
           'provider'::varchar(24) AS dim_kind,
           provider_norm AS dim_key,
           ''::varchar(128) AS secondary_key
@@ -1267,7 +1270,7 @@ export class PostgresRollupRecomputer {
         COUNT(*)::bigint AS turn_count,
         COUNT(*) FILTER (WHERE duration_ms > 0)::bigint AS valid_turn_duration_count,
         COALESCE(SUM(duration_ms) FILTER (WHERE duration_ms > 0), 0)::bigint AS raw_turn_duration_sum_ms,
-        COALESCE(SUM(LEAST(duration_ms, ?)) FILTER (WHERE duration_ms > 0), 0)::bigint AS capped_30m_turn_duration_sum_ms
+        COALESCE(SUM(${turnDurationSql(true)}) FILTER (WHERE duration_ms > 0), 0)::bigint AS capped_30m_turn_duration_sum_ms
       FROM distinct_turn_dims
       GROUP BY 1, 2, 3, 4, 5, 6
       `,
@@ -1318,7 +1321,8 @@ export class PostgresRollupRecomputer {
         bucket_start,
         owner_user_id,
         device_id,
-        project_key_norm,
+        has_project,
+        project_id_norm,
         harness,
         status,
         turn_count,
@@ -1340,7 +1344,8 @@ export class PostgresRollupRecomputer {
         (date_trunc('day', bucket_start AT TIME ZONE 'UTC') AT TIME ZONE 'UTC') AS bucket_start,
         owner_user_id,
         device_id,
-        project_key_norm,
+        has_project,
+        project_id_norm,
         harness,
         status,
         COALESCE(SUM(turn_count), 0)::bigint AS turn_count,
@@ -1361,7 +1366,7 @@ export class PostgresRollupRecomputer {
       WHERE owner_user_id = ?
         AND bucket_start >= ?::timestamptz
         AND bucket_start < ?::timestamptz
-      GROUP BY 1, 2, 3, 4, 5, 6
+      GROUP BY 1, 2, 3, 4, 5, 6, 7
       `,
       bindings
     )

@@ -1,3 +1,4 @@
+import { markPluginsUpdated, needsPluginRefresh, replaceLegacyRelay } from './privacy.js'
 import {
   DiskSpoolStore,
   loadReporterConfig,
@@ -36,6 +37,7 @@ import {
 } from './setup-wizard.js'
 import {
   isSyncCapableAdapter,
+  SyncCapabilityError,
   parseSinceOption,
   runHistoricalSync,
 } from './sync-runner.js'
@@ -223,7 +225,7 @@ export async function runInteractiveHub(options: InteractiveHubOptions): Promise
         {
           value: 'doctor',
           label: '环境自检与日志',
-          hint: '排查上报异常、查看最近日志与支持的 Harness',
+          hint: '排查上报异常、检查积压和支持的 Harness',
         },
         {
           value: 'exit',
@@ -267,7 +269,9 @@ export async function runInteractiveHub(options: InteractiveHubOptions): Promise
         switch (action) {
           case 'update-plugins': {
             renderSubPageHeader(viewport, ui, writeOut, '更新 Harness 插件')
-            const targets = outdatedStatuses.flatMap((status) => {
+            await replaceLegacyRelay(paths, env, cliEntryPath)
+            const refresh = needsPluginRefresh(paths)
+            const targets = (refresh ? installedStatuses : outdatedStatuses).flatMap((status) => {
               const adapter = registry.get(status.harness)
               return adapter ? [{ adapter, previousStatus: status }] : []
             })
@@ -282,6 +286,7 @@ export async function runInteractiveHub(options: InteractiveHubOptions): Promise
                 locale: 'zh',
                 embedded: true,
               })
+              if (refresh) await markPluginsUpdated(paths)
               rootNotice = {
                 tone: 'success',
                 text: `已将 ${updated.length} 个 Harness 插件更新至 v${CLI_VERSION}。`,
@@ -384,7 +389,10 @@ export async function runInteractiveHub(options: InteractiveHubOptions): Promise
           }
           continue
         }
-        const message = error instanceof Error ? error.message : String(error)
+        const sensitive = ['sync', 'websocket', 'doctor'].includes(action)
+        const message = sensitive && !(error instanceof SyncCapabilityError)
+          ? '本地遥测操作失败，请检查配置和文件访问权限。'
+          : error instanceof Error ? error.message : String(error)
         if (viewport.enabled) {
           rootNotice = { tone: 'error', text: `操作执行出错：${message}` }
         } else {
@@ -502,7 +510,7 @@ async function runHubSyncFlow(options: {
         return {
           value: adapter.id,
           label: `${adapter.displayName} (${adapter.id})`,
-          hint: installed
+          hint: adapter.syncOnly ? '仅历史同步' : installed
             ? '● 已启用'
             : detected
               ? '• 未启用'
@@ -1239,9 +1247,15 @@ async function runHubConfigFlow(options: {
     if (subAction === 'toggle-disabled') {
       const nextDisabled = !config.disabled
       await updateStoredConfig({ disabled: nextDisabled }, paths)
+      const relayStopped = nextDisabled
+        ? await stopRelayService({ paths, writeOut, ui, quiet: true })
+        : false
       const msg = nextDisabled ? '已暂停数据上报。' : '已恢复数据上报。'
       if (viewport.enabled) {
-        notice = { tone: 'success', text: msg }
+        notice = {
+          tone: 'success',
+          text: relayStopped ? `${msg} 已停止本地中继。` : msg,
+        }
       } else {
         writeOut(`${ui.statusLine('success', msg)}\n`)
       }

@@ -1,4 +1,6 @@
 import { chmod, mkdir, readFile, rename, writeFile } from 'node:fs/promises'
+import { withFileLock } from './file-lock.js'
+import { randomUUID } from 'node:crypto'
 import path from 'node:path'
 import { resolveReporterPaths } from './paths.js'
 import type {
@@ -18,6 +20,7 @@ const UPSTREAM_NAME_RE = /^[a-z0-9][a-z0-9._-]{0,47}$/
 export interface LoadConfigOptions {
   paths?: ReporterPaths
   env?: NodeJS.ProcessEnv
+  readOnly?: boolean
 }
 
 export interface UpsertUpstreamInput {
@@ -26,6 +29,7 @@ export interface UpsertUpstreamInput {
   deviceKey?: string | null
   enabled?: boolean
   timeoutMs?: number
+  projectNameMode?: string
 }
 
 export interface UpdateUpstreamPatch {
@@ -33,6 +37,7 @@ export interface UpdateUpstreamPatch {
   deviceKey?: string | null
   enabled?: boolean
   timeoutMs?: number | null
+  projectNameMode?: string
 }
 
 export async function readStoredConfig(
@@ -42,11 +47,13 @@ export async function readStoredConfig(
     const raw = await readFile(paths.configFile, 'utf8')
     const parsed = JSON.parse(raw) as unknown
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-      return {}
+      throw new Error('Invalid configuration')
     }
     return parsed as StoredReporterConfig
-  } catch {
-    return {}
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return {}
+    // A failed read must not let automatic privacy profile creation overwrite credentials.
+    throw new Error('Cannot read TokTaken configuration. Check config.json and its permissions.')
   }
 }
 
@@ -66,79 +73,95 @@ export async function updateStoredConfig(
   patch: Partial<StoredReporterConfig>,
   paths: ReporterPaths = resolveReporterPaths()
 ): Promise<StoredReporterConfig> {
-  const existing = await readStoredConfig(paths)
-  const next: StoredReporterConfig = { ...existing }
+  return withFileLock(paths.configFile + '.lock', async () => {
+    const existing = await readStoredConfig(paths)
+    const next: StoredReporterConfig = { ...existing }
 
-  if (patch.upstreams !== undefined) {
-    const cleaned = sanitizeStoredUpstreams(patch.upstreams)
-    if (cleaned.length > 0) {
-      next.upstreams = cleaned
-      syncLegacyFieldsFromUpstreams(next)
-    } else {
-      delete next.upstreams
-    }
-  }
-
-  let primaryChanged = false
-  if (patch.apiUrl !== undefined) {
-    const normalized = normalizeApiUrl(patch.apiUrl)
-    if (normalized) {
-      next.apiUrl = normalized
-    } else {
-      delete next.apiUrl
-    }
-    primaryChanged = true
-  }
-  if (patch.deviceKey !== undefined) {
-    const trimmed = patch.deviceKey.trim()
-    if (trimmed) {
-      next.deviceKey = trimmed
-    } else {
-      delete next.deviceKey
-    }
-    primaryChanged = true
-  }
-
-  // Keep the primary upstream entry in sync when legacy `config set` or setup updates apiUrl/deviceKey.
-  if (primaryChanged && next.upstreams && next.upstreams.length > 0) {
-    const primaryIdx = findPrimaryStoredIndex(next.upstreams)
-    const primary = next.upstreams[primaryIdx]
-    if (primary) {
-      const updatedPrimary: StoredUpstreamConfig = {
-        ...primary,
-        ...(next.apiUrl ? { apiUrl: next.apiUrl } : {}),
+    if (patch.upstreams !== undefined) {
+      const cleaned = sanitizeStoredUpstreams(patch.upstreams)
+      if (cleaned.length > 0) {
+        next.upstreams = cleaned
+        syncLegacyFieldsFromUpstreams(next)
+      } else {
+        delete next.upstreams
       }
-      if (patch.deviceKey !== undefined) {
-        if (next.deviceKey) {
-          updatedPrimary.deviceKey = next.deviceKey
-        } else {
-          delete updatedPrimary.deviceKey
+    }
+
+    let primaryChanged = false
+    if (patch.apiUrl !== undefined) {
+      const normalized = normalizeApiUrl(patch.apiUrl)
+      if (normalized) {
+        next.apiUrl = normalized
+      } else {
+        delete next.apiUrl
+      }
+      primaryChanged = true
+    }
+    if (patch.deviceKey !== undefined) {
+      const trimmed = patch.deviceKey.trim()
+      if (trimmed) {
+        next.deviceKey = trimmed
+      } else {
+        delete next.deviceKey
+      }
+      primaryChanged = true
+    }
+
+    // Keep the primary upstream entry in sync when legacy `config set` or setup updates apiUrl/deviceKey.
+    if (primaryChanged && next.upstreams && next.upstreams.length > 0) {
+      const primaryIdx = findPrimaryStoredIndex(next.upstreams)
+      const primary = next.upstreams[primaryIdx]
+      if (primary) {
+        const updatedPrimary: StoredUpstreamConfig = {
+          ...primary,
+          ...(next.apiUrl ? { apiUrl: next.apiUrl } : {}),
         }
+        if (patch.deviceKey !== undefined) {
+          if (next.deviceKey) {
+            updatedPrimary.deviceKey = next.deviceKey
+          } else {
+            delete updatedPrimary.deviceKey
+          }
+        }
+        next.upstreams = next.upstreams.map((item, idx) =>
+          idx === primaryIdx ? updatedPrimary : item
+        )
       }
-      next.upstreams = next.upstreams.map((item, idx) =>
-        idx === primaryIdx ? updatedPrimary : item
-      )
     }
-  }
 
-  if (patch.disabled !== undefined) {
-    next.disabled = patch.disabled
-  }
-  if (patch.debug !== undefined) {
-    next.debug = patch.debug
-  }
-  if (patch.timeoutMs !== undefined && Number.isFinite(patch.timeoutMs) && patch.timeoutMs > 0) {
-    next.timeoutMs = Math.round(patch.timeoutMs)
-  }
-  if (patch.harnessOptions !== undefined) {
-    next.harnessOptions = {
-      ...(existing.harnessOptions ?? {}),
-      ...patch.harnessOptions,
+    if (patch.disabled !== undefined) {
+      next.disabled = patch.disabled
     }
-  }
+    if (patch.debug !== undefined) {
+      next.debug = patch.debug
+    }
+    if (patch.timeoutMs !== undefined && Number.isFinite(patch.timeoutMs) && patch.timeoutMs > 0) {
+      next.timeoutMs = Math.round(patch.timeoutMs)
+    }
+    if (patch.harnessOptions !== undefined) {
+      next.harnessOptions = {
+        ...(existing.harnessOptions ?? {}),
+        ...patch.harnessOptions,
+      }
+    }
 
-  await writeStoredConfig(next, paths)
-  return next
+    if (primaryChanged && !next.upstreams?.length) {
+      const [primary] = materializeStoredUpstreams(next)
+      if (primary) {
+        const profile = next.localProfiles?.['primary-default']
+        next.upstreams = [
+          {
+            ...primary,
+            localId: profile?.localId ?? randomUUID().replaceAll('-', ''),
+            privacy: { projectNameMode: readMode(profile?.privacy) },
+          },
+        ]
+        if (profile) delete next.localProfiles!['primary-default']
+      }
+    }
+    await writeStoredConfig(next, paths)
+    return next
+  })
 }
 
 /**
@@ -161,49 +184,59 @@ export async function upsertUpstreamConfig(
     throw new Error(`Invalid upstream API URL "${input.apiUrl}". Use an http:// or https:// URL.`)
   }
 
-  const existing = await readStoredConfig(paths)
-  const list = materializeStoredUpstreams(existing)
-  const existingIdx = list.findIndex((item) => item.name === name)
-  const prev = existingIdx >= 0 ? list[existingIdx] : undefined
+  return withFileLock(paths.configFile + '.lock', async () => {
+    const existing = await readStoredConfig(paths)
+    const list = materializeStoredUpstreams(existing)
+    const existingIdx = list.findIndex((item) => item.name === name)
+    const prev = existingIdx >= 0 ? list[existingIdx] : undefined
 
-  const entry: StoredUpstreamConfig = {
-    name,
-    apiUrl,
-    enabled: input.enabled ?? prev?.enabled ?? true,
-  }
-
-  if (input.deviceKey !== undefined) {
-    const trimmed = input.deviceKey?.trim() ?? ''
-    if (trimmed) {
-      entry.deviceKey = trimmed
+    const entry: StoredUpstreamConfig = {
+      name,
+      localId: prev?.localId ?? randomUUID().replaceAll('-', ''),
+      apiUrl,
+      enabled: input.enabled ?? prev?.enabled ?? true,
+      privacy: {
+        projectNameMode: input.projectNameMode ?? prev?.privacy?.projectNameMode ?? 'partial',
+      },
     }
-  } else if (prev?.deviceKey) {
-    entry.deviceKey = prev.deviceKey
-  }
 
-  if (input.timeoutMs !== undefined && Number.isFinite(input.timeoutMs) && input.timeoutMs >= 250) {
-    entry.timeoutMs = Math.round(input.timeoutMs)
-  } else if (prev?.timeoutMs !== undefined) {
-    entry.timeoutMs = prev.timeoutMs
-  }
+    if (input.deviceKey !== undefined) {
+      const trimmed = input.deviceKey?.trim() ?? ''
+      if (trimmed) {
+        entry.deviceKey = trimmed
+      }
+    } else if (prev?.deviceKey) {
+      entry.deviceKey = prev.deviceKey
+    }
 
-  const nextList =
-    existingIdx >= 0
-      ? list.map((item, idx) => (idx === existingIdx ? entry : item))
-      : [...list, entry]
+    if (
+      input.timeoutMs !== undefined &&
+      Number.isFinite(input.timeoutMs) &&
+      input.timeoutMs >= 250
+    ) {
+      entry.timeoutMs = Math.round(input.timeoutMs)
+    } else if (prev?.timeoutMs !== undefined) {
+      entry.timeoutMs = prev.timeoutMs
+    }
 
-  const nextConfig: StoredReporterConfig = {
-    ...existing,
-    upstreams: nextList,
-  }
-  syncLegacyFieldsFromUpstreams(nextConfig)
-  await writeStoredConfig(nextConfig, paths)
+    const nextList =
+      existingIdx >= 0
+        ? list.map((item, idx) => (idx === existingIdx ? entry : item))
+        : [...list, entry]
 
-  return {
-    upstream: entry,
-    created: existingIdx < 0,
-    config: nextConfig,
-  }
+    const nextConfig: StoredReporterConfig = {
+      ...existing,
+      upstreams: nextList,
+    }
+    syncLegacyFieldsFromUpstreams(nextConfig)
+    await writeStoredConfig(nextConfig, paths)
+
+    return {
+      upstream: entry,
+      created: existingIdx < 0,
+      config: nextConfig,
+    }
+  })
 }
 
 export async function updateUpstreamConfig(
@@ -216,53 +249,58 @@ export async function updateUpstreamConfig(
     throw new Error(`Invalid upstream name "${rawName}".`)
   }
 
-  const existing = await readStoredConfig(paths)
-  const list = materializeStoredUpstreams(existing)
-  const idx = list.findIndex((item) => item.name === name)
-  if (idx < 0 || !list[idx]) {
-    throw new Error(`Upstream "${name}" not found.`)
-  }
-
-  const current = list[idx]
-  const updated: StoredUpstreamConfig = { ...current }
-
-  if (patch.apiUrl !== undefined) {
-    const normalized = normalizeApiUrl(patch.apiUrl)
-    if (!normalized) {
-      throw new Error(`Invalid upstream API URL "${patch.apiUrl}".`)
+  return withFileLock(paths.configFile + '.lock', async () => {
+    const existing = await readStoredConfig(paths)
+    const list = materializeStoredUpstreams(existing)
+    const idx = list.findIndex((item) => item.name === name)
+    if (idx < 0 || !list[idx]) {
+      throw new Error(`Upstream "${name}" not found.`)
     }
-    updated.apiUrl = normalized
-  }
-  if (patch.deviceKey !== undefined) {
-    const trimmed = patch.deviceKey?.trim() ?? ''
-    if (trimmed) {
-      updated.deviceKey = trimmed
-    } else {
-      delete updated.deviceKey
-    }
-  }
-  if (patch.enabled !== undefined) {
-    updated.enabled = patch.enabled
-  }
-  if (patch.timeoutMs !== undefined) {
-    if (patch.timeoutMs === null) {
-      delete updated.timeoutMs
-    } else if (Number.isFinite(patch.timeoutMs) && patch.timeoutMs >= 250) {
-      updated.timeoutMs = Math.round(patch.timeoutMs)
-    } else {
-      throw new Error('Upstream timeoutMs must be a number >= 250.')
-    }
-  }
 
-  const nextList = list.map((item, i) => (i === idx ? updated : item))
-  const nextConfig: StoredReporterConfig = {
-    ...existing,
-    upstreams: nextList,
-  }
-  syncLegacyFieldsFromUpstreams(nextConfig)
-  await writeStoredConfig(nextConfig, paths)
+    const current = list[idx]
+    const updated: StoredUpstreamConfig = { ...current }
 
-  return { upstream: updated, config: nextConfig }
+    if (patch.apiUrl !== undefined) {
+      const normalized = normalizeApiUrl(patch.apiUrl)
+      if (!normalized) {
+        throw new Error(`Invalid upstream API URL "${patch.apiUrl}".`)
+      }
+      updated.apiUrl = normalized
+    }
+    if (patch.deviceKey !== undefined) {
+      const trimmed = patch.deviceKey?.trim() ?? ''
+      if (trimmed) {
+        updated.deviceKey = trimmed
+      } else {
+        delete updated.deviceKey
+      }
+    }
+    if (patch.enabled !== undefined) {
+      updated.enabled = patch.enabled
+    }
+    if (patch.timeoutMs !== undefined) {
+      if (patch.timeoutMs === null) {
+        delete updated.timeoutMs
+      } else if (Number.isFinite(patch.timeoutMs) && patch.timeoutMs >= 250) {
+        updated.timeoutMs = Math.round(patch.timeoutMs)
+      } else {
+        throw new Error('Upstream timeoutMs must be a number >= 250.')
+      }
+    }
+    if (patch.projectNameMode !== undefined) {
+      updated.privacy = { ...updated.privacy, projectNameMode: patch.projectNameMode }
+    }
+
+    const nextList = list.map((item, i) => (i === idx ? updated : item))
+    const nextConfig: StoredReporterConfig = {
+      ...existing,
+      upstreams: nextList,
+    }
+    syncLegacyFieldsFromUpstreams(nextConfig)
+    await writeStoredConfig(nextConfig, paths)
+
+    return { upstream: updated, config: nextConfig }
+  })
 }
 
 export async function removeUpstreamConfig(
@@ -274,25 +312,27 @@ export async function removeUpstreamConfig(
     throw new Error(`Invalid upstream name "${rawName}".`)
   }
 
-  const existing = await readStoredConfig(paths)
-  const list = materializeStoredUpstreams(existing)
-  const nextList = list.filter((item) => item.name !== name)
-  if (nextList.length === list.length) {
-    return { removed: false, config: existing }
-  }
+  return withFileLock(paths.configFile + '.lock', async () => {
+    const existing = await readStoredConfig(paths)
+    const list = materializeStoredUpstreams(existing)
+    const nextList = list.filter((item) => item.name !== name)
+    if (nextList.length === list.length) {
+      return { removed: false, config: existing }
+    }
 
-  const nextConfig: StoredReporterConfig = { ...existing }
-  if (nextList.length > 0) {
-    nextConfig.upstreams = nextList
-    syncLegacyFieldsFromUpstreams(nextConfig)
-  } else {
-    delete nextConfig.upstreams
-    delete nextConfig.apiUrl
-    delete nextConfig.deviceKey
-  }
+    const nextConfig: StoredReporterConfig = { ...existing }
+    if (nextList.length > 0) {
+      nextConfig.upstreams = nextList
+      syncLegacyFieldsFromUpstreams(nextConfig)
+    } else {
+      delete nextConfig.upstreams
+      delete nextConfig.apiUrl
+      delete nextConfig.deviceKey
+    }
 
-  await writeStoredConfig(nextConfig, paths)
-  return { removed: true, config: nextConfig }
+    await writeStoredConfig(nextConfig, paths)
+    return { removed: true, config: nextConfig }
+  })
 }
 
 export async function loadReporterConfig(
@@ -304,7 +344,8 @@ export async function loadReporterConfig(
 
   const disabled = parseEnvBoolean(env.TOKTAKEN_DISABLED) ?? Boolean(stored.disabled)
   const debug = parseEnvBoolean(env.TOKTAKEN_DEBUG) ?? Boolean(stored.debug)
-  const timeoutMs = parseTimeoutMs(env.TOKTAKEN_TIMEOUT_MS) ?? stored.timeoutMs ?? DEFAULT_TIMEOUT_MS
+  const timeoutMs =
+    parseTimeoutMs(env.TOKTAKEN_TIMEOUT_MS) ?? stored.timeoutMs ?? DEFAULT_TIMEOUT_MS
 
   const envApiUrl = normalizeApiUrl(env.TOKTAKEN_API_URL)
   const envDeviceKey = normalizeSecret(env.TOKTAKEN_DEVICE_KEY)
@@ -332,6 +373,7 @@ export async function loadReporterConfig(
       upstreams = [
         {
           name: DEFAULT_UPSTREAM_NAME,
+          projectNameMode: 'partial',
           apiUrl: DEFAULT_API_URL,
           deviceKey: null,
           enabled: true,
@@ -346,16 +388,8 @@ export async function loadReporterConfig(
     const primaryIdx = findPrimaryResolvedIndex(upstreams)
     const primary = upstreams[primaryIdx]!
 
-    primaryApiUrlSource = envApiUrl
-      ? 'env'
-      : primary.source === 'file'
-        ? 'file'
-        : 'default'
-    primaryDeviceKeySource = envDeviceKey
-      ? 'env'
-      : primary.deviceKey
-        ? 'file'
-        : 'none'
+    primaryApiUrlSource = envApiUrl ? 'env' : primary.source === 'file' ? 'file' : 'default'
+    primaryDeviceKeySource = envDeviceKey ? 'env' : primary.deviceKey ? 'file' : 'none'
 
     if (envApiUrl || envDeviceKey) {
       upstreams[primaryIdx] = {
@@ -373,6 +407,22 @@ export async function loadReporterConfig(
     }
   }
 
+  // Only persist the binding and privacy policy for environment-only profiles.
+  // Never copy environment credentials into config.json.
+  for (const u of upstreams) {
+    if (u.localId || (!envUpstreams && upstreamsSource === 'file')) continue
+    const slot = (envUpstreams ? 'env-' : 'primary-') + u.name
+    const binding = stored.localProfiles?.[slot]
+    if (binding && validLocalId(binding.localId)) {
+      u.localId = binding.localId
+      if (validMode(u.projectNameMode)) u.projectNameMode = readMode(binding.privacy)
+    }
+  }
+  const ids = new Set(upstreams.map((u) => u.localId))
+  if (!options.readOnly && (ids.has(undefined) || ids.size !== upstreams.length)) {
+    await bindLocalProfiles(paths, upstreams, Boolean(envUpstreams))
+  }
+  for (const upstream of upstreams) configPaths.set(upstream, paths)
   const primaryUpstream =
     upstreams.find((item) => item.primary) ??
     upstreams.find((item) => item.enabled) ??
@@ -405,7 +455,7 @@ export function normalizeUpstreamName(raw: string | undefined): string | null {
 
 export function maskDeviceKey(key: string | null | undefined): string {
   if (!key) return '(not set)'
-  if (key.length <= 12) return `${key.slice(0, 4)}***`
+  if (key.length <= 14) return '***'
   return `${key.slice(0, 10)}…${key.slice(-4)}`
 }
 
@@ -473,13 +523,13 @@ function buildFileUpstreams(
   const primaryIdx = findPrimaryStoredIndex(list)
   return list.map((item, idx) => ({
     name: item.name,
+    ...(item.localId ? { localId: item.localId } : {}),
+    projectNameMode: item.privacy?.projectNameMode ?? 'partial',
     apiUrl: item.apiUrl,
     deviceKey: normalizeSecret(item.deviceKey),
     enabled: item.enabled !== false,
     timeoutMs:
-      typeof item.timeoutMs === 'number' &&
-      Number.isFinite(item.timeoutMs) &&
-      item.timeoutMs >= 250
+      typeof item.timeoutMs === 'number' && Number.isFinite(item.timeoutMs) && item.timeoutMs >= 250
         ? Math.round(item.timeoutMs)
         : defaultTimeoutMs,
     source: 'file',
@@ -487,9 +537,7 @@ function buildFileUpstreams(
   }))
 }
 
-function sanitizeStoredUpstreams(
-  items: readonly StoredUpstreamConfig[]
-): StoredUpstreamConfig[] {
+function sanitizeStoredUpstreams(items: readonly StoredUpstreamConfig[]): StoredUpstreamConfig[] {
   const seen = new Set<string>()
   const out: StoredUpstreamConfig[] = []
   for (const item of items) {
@@ -501,7 +549,9 @@ function sanitizeStoredUpstreams(
     const deviceKey = normalizeSecret(item.deviceKey)
     out.push({
       name,
+      ...(validLocalId(item.localId) ? { localId: item.localId } : {}),
       apiUrl,
+      privacy: { projectNameMode: readMode(item.privacy) },
       ...(deviceKey ? { deviceKey } : {}),
       enabled: item.enabled !== false,
       ...(typeof item.timeoutMs === 'number' &&
@@ -544,6 +594,7 @@ function parseEnvUpstreams(
           : defaultTimeoutMs
       out.push({
         name,
+        projectNameMode: readMode(item.privacy),
         apiUrl,
         deviceKey,
         enabled: item.enabled !== false,
@@ -612,4 +663,86 @@ function parseTimeoutMs(raw: string | undefined): number | undefined {
 
 export function resolveConfigFileDir(paths: ReporterPaths): string {
   return path.dirname(paths.configFile)
+}
+
+// Keep filesystem paths out of serialized configuration and diagnostics.
+const configPaths = new WeakMap<ResolvedUpstreamConfig, ReporterPaths>()
+export function pathsForUpstream(upstream: ResolvedUpstreamConfig) {
+  return configPaths.get(upstream)
+}
+
+export function validLocalId(id: unknown): id is string {
+  return typeof id === 'string' && /^[0-9a-f]{32}$/.test(id)
+}
+
+export function readMode(privacy: unknown): string {
+  if (privacy === undefined) return 'partial'
+  if (!privacy || typeof privacy !== 'object') return 'invalid'
+  const mode = (privacy as { projectNameMode?: unknown }).projectNameMode
+  return mode === undefined ? 'partial' : validMode(mode) ? mode : 'invalid'
+}
+
+export function validMode(mode: unknown): mode is 'partial' | 'full' {
+  return mode === 'partial' || mode === 'full'
+}
+
+async function bindLocalProfiles(
+  paths: ReporterPaths,
+  upstreams: ResolvedUpstreamConfig[],
+  envList: boolean
+) {
+  await withFileLock(paths.configFile + '.lock', async () => {
+    const stored = await readStoredConfig(paths)
+    const list = materializeStoredUpstreams(stored)
+    const profiles = stored.localProfiles ?? {}
+    const used = new Set<string>()
+    let changed = false
+    for (const upstream of upstreams) {
+      const entry = !envList && list.find((item) => item.name === upstream.name)
+      const slot = (envList ? 'env-' : 'primary-') + upstream.name
+      const binding = entry || profiles[slot]
+      let id = binding?.localId
+      if (!validLocalId(id) || used.has(id)) {
+        id = randomUUID().replaceAll('-', '')
+        if (entry) {
+          entry.localId = id
+          entry.privacy ??= { projectNameMode: 'partial' }
+        } else
+          profiles[slot] = {
+            localId: id,
+            privacy: { projectNameMode: upstream.projectNameMode ?? 'partial' },
+          }
+        changed = true
+      }
+      if (binding && validMode(upstream.projectNameMode))
+        upstream.projectNameMode = readMode(binding.privacy)
+      upstream.localId = id
+      used.add(id)
+    }
+    if (changed) {
+      if (list.length) stored.upstreams = list
+      if (Object.keys(profiles).length) stored.localProfiles = profiles
+      await writeStoredConfig(stored, paths)
+    }
+  })
+}
+
+export async function setProjectNameMode(
+  paths: ReporterPaths,
+  upstream: ResolvedUpstreamConfig,
+  mode: string
+) {
+  if ((!validMode(mode) && mode !== 'invalid') || !validLocalId(upstream.localId))
+    throw new Error('Invalid project-name mode or upstream.')
+  await withFileLock(paths.configFile + '.lock', async () => {
+    const stored = await readStoredConfig(paths)
+    const binding = [
+      ...(stored.upstreams ?? []),
+      ...Object.values(stored.localProfiles ?? {}),
+    ].find((entry) => entry.localId === upstream.localId)
+    if (!binding) throw new Error('Upstream configuration changed. Run setup again.')
+    binding.privacy = { projectNameMode: mode }
+    await writeStoredConfig(stored, paths)
+    upstream.projectNameMode = mode
+  })
 }

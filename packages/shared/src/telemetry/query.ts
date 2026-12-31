@@ -1,5 +1,5 @@
-import type { AnalyticsScopeType, OrganizationRole } from '../scope/scope.js'
-import type { TelemetryRequestType } from './turn.js'
+import type { OrganizationRole } from '../scope/scope.js'
+import type { TelemetryRequestType, TurnDurationSource } from './turn.js'
 
 export type TelemetryStoreDriverName = 'postgres' | 'doris'
 
@@ -10,7 +10,7 @@ export type TelemetryRangePreset = '24h' | '7d' | '30d'
 export type TelemetryDimension =
   | 'ownerUserId'
   | 'deviceId'
-  | 'projectKey'
+  | 'projectId'
   | 'harness'
   | 'harnessId'
   | 'requestType'
@@ -28,12 +28,10 @@ export interface TelemetryTimeRange {
 }
 
 export interface TelemetryFilter {
-  scopeType?: AnalyticsScopeType
-  scopeIds?: string[]
   ownerUserIds?: number[]
   deviceIds?: string[]
   sessionIds?: string[]
-  projectKeys?: string[]
+  projectIds?: string[]
   harnesses?: string[]
   harnessIds?: string[]
   requestTypes?: TelemetryRequestType[]
@@ -55,7 +53,7 @@ export interface TelemetryTimeSeriesQuery {
   includeCacheWriteByTtl?: boolean
   /** When true, also aggregates reliable turn duration metrics (`totalTurnDurationMs`, `validTurnDurationCount`). Defaults to false. */
   includeTurnDuration?: boolean
-  /** Optional per-turn duration cap (ms) applied when `includeTurnDuration` is enabled. */
+  /** Optional legacy/estimated/unknown turn cap (ms) applied when `includeTurnDuration` is enabled. */
   maxTurnDurationMs?: number
 }
 
@@ -87,7 +85,7 @@ export interface TelemetrySummaryQuery {
   timeRange: TelemetryTimeRange
   filters?: TelemetryFilter
   /**
-   * Optional per-turn duration cap (ms) applied when aggregating turn durations
+   * Optional legacy/estimated/unknown turn cap (ms) applied when aggregating turn durations
    * (`avgTurnDurationMs`, `totalTurnDurationMs`) to protect against idle/sleep outliers.
    * Each storage driver translates this into its native SQL dialect.
    */
@@ -130,9 +128,17 @@ export interface TelemetryBreakdownQuery {
   secondaryDimension?: TelemetryDimension
   filters?: TelemetryFilter
   limit?: number
+  /** Read a bounded page in ascending (key, secondaryKey) order instead of token order. */
+  keyPage?: { after?: { key: string; secondaryKey?: string } }
+  /** Count distinct owners contributing positive tokens across the entire window. */
+  includeActiveOwnerCount?: boolean
+  /** Keep the union of the top token pairs in each direction, including ties, before paging. */
+  topPairs?: { perKey: number; perSecondaryKey?: number }
+  /** Skip turn aggregation for request-only comparisons. When false turnCount is zero. */
+  includeTurnCount?: boolean
   /** When true, also aggregates reliable per-group `avgTurnDurationMs` from `telemetry_turns` */
   includeTurnDuration?: boolean
-  /** Optional per-turn duration cap (ms) applied when `includeTurnDuration` is enabled */
+  /** Optional legacy/estimated/unknown turn cap (ms) applied when `includeTurnDuration` is enabled */
   maxTurnDurationMs?: number
   /** When true, populates per-item `cacheWriteByTtl` breakdown from raw JSONB/MAP tiers (defaults to false). */
   includeCacheWriteByTtl?: boolean
@@ -140,6 +146,7 @@ export interface TelemetryBreakdownQuery {
 
 export interface TelemetryBreakdownItem {
   key: string
+  activeOwnerCount?: number
   secondaryKey?: string
   label?: string
   requestCount: number
@@ -178,11 +185,13 @@ export interface TelemetryRecentTurnItem {
   deviceKind?: string
   harness: string
   harnessVersion: string | null
-  projectKey: string | null
+  projectId: string | null
+  projectDisplayName?: string
   status: string
   startedAt: string | null
   endedAt: string
   durationMs: number
+  durationSource?: TurnDurationSource | null
   requestCount: number
   errorRequestCount: number
   models: string[]
@@ -235,6 +244,7 @@ export interface PersonalAnalyticsSummary extends TelemetrySummaryMetrics {
 export interface PersonalAnalyticsQueryParams {
   range?: TelemetryRangePreset
   bucket?: TimeBucketInterval
+  projectId?: string
   deviceId?: string
   harness?: string
   model?: string
@@ -251,6 +261,7 @@ export interface PersonalAnalyticsDashboardResponse {
     models: TelemetryBreakdownItem[]
     requestTypes: TelemetryBreakdownItem[]
     harnesses: TelemetryBreakdownItem[]
+    projects: TelemetryBreakdownItem[]
     devices: TelemetryBreakdownItem[]
     reasoningEfforts: TelemetryBreakdownItem[]
   }
@@ -266,7 +277,7 @@ export interface OrganizationAnalyticsQueryParams {
   requestType?: TelemetryRequestType
 }
 
-export interface OrganizationAnalyticsSummary extends PersonalAnalyticsSummary {
+export interface OrganizationAnalyticsSummary extends Omit<PersonalAnalyticsSummary, 'activeProjectCount'> {
   memberCount: number
   activeMemberCount: number
 }
@@ -348,10 +359,10 @@ export interface OverviewTodayMetrics extends OverviewTokenBreakdown {
   requestCount: number
   errorCount: number
   avgTurnDurationMs: number | null
-  activeProjectCount: number
 }
 
 export interface PersonalOverviewTodayMetrics extends OverviewTodayMetrics {
+  activeProjectCount: number
   activeDeviceCount: number
 }
 
@@ -511,19 +522,18 @@ export interface OverviewRealtimeRankingItem {
   maxCostUsd: number
 }
 
-export interface OverviewRealtimeRankings {
-  /** Personal view only (omitted in Organization view to protect member device privacy) */
-  devices?: OverviewRealtimeRankingItem[]
-  /** Organization view only */
-  members?: OverviewRealtimeRankingItem[]
-  projects: OverviewRealtimeRankingItem[]
-}
+/** Project and device identity is private to the personal dashboard. */
+export type OverviewRealtimeRankings =
+  | { devices: OverviewRealtimeRankingItem[]; projects: OverviewRealtimeRankingItem[]; members?: never }
+  | { members: OverviewRealtimeRankingItem[]; devices?: never; projects?: never }
 
 export interface OverviewRealtimeResponse {
   generatedAt: string
   windowMinutes: number
   points: OverviewRealtimeMinutePoint[]
   totals: OverviewRealtimeTotals
+  /** Personal only, keyed by wire ID. */
+  projectNames?: Record<string, string>
   rankings: OverviewRealtimeRankings
 }
 

@@ -41,6 +41,10 @@ export class HarnessRegistry {
     return adapter
   }
 
+  listPlugins(): HarnessAdapter[] {
+    return this.list().filter((item) => !item.syncOnly)
+  }
+
   list(): HarnessAdapter[] {
     return Array.from(this.adapters.values())
   }

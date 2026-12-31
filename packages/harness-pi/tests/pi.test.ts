@@ -7,7 +7,7 @@ import { describe, it } from 'node:test'
 import { pathToFileURL } from 'node:url'
 import type { TelemetryRealtimeIngestInput } from '@toktaken/shared'
 import {
-  FileCursorStore,
+  FileCursorStore, loadReporterConfig, upstreamMaskKey, transformTurnToV2,
   RelayServer,
   resolveReporterPaths,
   sanitizeTurnPayload,
@@ -373,6 +373,7 @@ describe('@toktaken/harness-pi', () => {
 
   it('streams coalesced message_end pulses directly over node:net to RelayServer with zero subprocess spawns', async () => {
     const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'toktaken-pi-rt-ext-'))
+    const prevConfigDir = process.env.TOKTAKEN_CONFIG_DIR
     const prevStateDir = process.env.TOKTAKEN_STATE_DIR
     const prevCoalesce = process.env.TOKTAKEN_PLUGIN_COALESCE_MS
     let relay: RelayServer | null = null
@@ -380,6 +381,7 @@ describe('@toktaken/harness-pi', () => {
     try {
       const stateDir = path.join(tmpDir, 'state')
       const configDir = path.join(tmpDir, 'config')
+      process.env.TOKTAKEN_CONFIG_DIR = configDir
       process.env.TOKTAKEN_STATE_DIR = stateDir
       process.env.TOKTAKEN_PLUGIN_COALESCE_MS = '30'
 
@@ -437,6 +439,9 @@ describe('@toktaken/harness-pi', () => {
         },
       }
 
+      // Neither event IDs nor wall time can stand in for a missing historical response ID.
+      onMessageEnd({ id: 'not-an-entry', message: { role: 'assistant', usage: { input: 9 } } }, ctx)
+      onMessageEnd({ message: { role: 'assistant', responseId: 'no-session', usage: { input: 9 } } }, {})
       // User message ignored; duplicate assistant responseId coalesced (latest wins).
       onMessageEnd({ message: { role: 'user', usage: { input: 50, output: 10 } } }, ctx)
       onMessageEnd(
@@ -452,19 +457,14 @@ describe('@toktaken/harness-pi', () => {
         },
         ctx
       )
-      onMessageEnd(
-        {
-          id: 'ev_2',
-          message: {
-            role: 'assistant',
-            responseId: 'resp_pi_rt_1',
-            model: 'deepseek-v4.1-flash::only=DeepSeek',
-            timestamp: 1791991431000,
-            usage: { input: 500, output: 95, cacheRead: 1000, cacheWrite: 200 },
-          },
-        },
-        ctx
-      )
+      const message = {
+        role: 'assistant',
+        responseId: 'resp_pi_rt_1',
+        model: 'deepseek-v4.1-flash::only=DeepSeek',
+        timestamp: 1791991431000,
+        usage: { input: 500, output: 95, cacheRead: 1000, cacheWrite: 200 },
+      }
+      onMessageEnd({ id: 'ev_2', message }, ctx)
 
       const deadline = Date.now() + 2_500
       while (receivedBatches.length === 0 && Date.now() < deadline) {
@@ -473,10 +473,19 @@ describe('@toktaken/harness-pi', () => {
 
       assert.equal(receivedBatches.length, 1)
       assert.equal(receivedBatches[0]?.harness, 'pi')
-      assert.equal(receivedBatches[0]?.projectKey, 'pi-realtime-repo')
+      const profile = (await loadReporterConfig({ paths, env: {} })).upstreams[0]!
+      const history = extractTurnsFromPiSession(parsePiSessionContent([
+        { type: 'session', id: ctx.sessionManager.getSessionId(), cwd: ctx.cwd },
+        { type: 'message', id: 'entry', message },
+      ].map(row => JSON.stringify(row)).join('\n')), { finalizeLastTurn: true })
+      const wire = transformTurnToV2(history.turns[0]!, await upstreamMaskKey(profile))
+      assert.ok(wire.ok)
+      assert.equal(receivedBatches[0]?.identityVersion, 2)
+      assert.equal(receivedBatches[0]?.projectKey, undefined)
+      assert.equal(receivedBatches[0]?.projectId, wire.payload.projectId)
       assert.deepEqual(receivedBatches[0]?.requests, [
         {
-          requestId: 'pi-rt-sess-1:resp_pi_rt_1',
+          requestId: wire.payload.requests[0]!.requestId,
           model: 'deepseek-v4.1-flash',
           inputTokens: 500,
           outputTokens: 95,
@@ -486,6 +495,8 @@ describe('@toktaken/harness-pi', () => {
         },
       ])
     } finally {
+      if (prevConfigDir === undefined) delete process.env.TOKTAKEN_CONFIG_DIR
+      else process.env.TOKTAKEN_CONFIG_DIR = prevConfigDir
       if (prevStateDir === undefined) delete process.env.TOKTAKEN_STATE_DIR
       else process.env.TOKTAKEN_STATE_DIR = prevStateDir
       if (prevCoalesce === undefined) delete process.env.TOKTAKEN_PLUGIN_COALESCE_MS
@@ -524,7 +535,7 @@ describe('@toktaken/harness-pi', () => {
     }
   })
 
-  it('bounds long shared-prefix remote responseIds without colliding or hanging during sanitization', () => {
+  it('preserves long shared-prefix remote responseIds without colliding or hanging during sanitization', () => {
     const sharedPrefix = 'prc1.' + 'eyJyZW1vdGUiOiJyYzEu'.repeat(10)
     const raw = [
       JSON.stringify({
@@ -575,18 +586,63 @@ describe('@toktaken/harness-pi', () => {
     const turn = extracted.turns[0]!
     assert.equal(turn.requests.length, 2)
     assert.notEqual(turn.requests[0]?.requestId, turn.requests[1]?.requestId)
-    assert.match(
-      turn.requests[0]?.requestId ?? '',
-      /^01a17272-2d11-724b-a6cb-fcf137f5a96a:h:[0-9a-f]{24}$/
-    )
-    assert.match(
-      turn.requests[1]?.requestId ?? '',
-      /^01a17272-2d11-724b-a6cb-fcf137f5a96a:h:[0-9a-f]{24}$/
-    )
-
+    assert.equal(turn.requests[0]?.requestId, turn.sessionId + ':' + sharedPrefix + 'unique-step-1')
+    assert.equal(turn.requests[1]?.requestId, turn.sessionId + ':' + sharedPrefix + 'unique-step-2')
+    const wire = transformTurnToV2(turn, Buffer.alloc(32))
+    assert.ok(wire.ok)
+    assert.notEqual(wire.payload.requests[0]?.requestId, wire.payload.requests[1]?.requestId)
     const sanitized = sanitizeTurnPayload(turn)
     assert.equal(sanitized.requests.length, 2)
     assert.equal(sanitized.requests[0]?.requestId, turn.requests[0]?.requestId)
     assert.equal(sanitized.requests[1]?.requestId, turn.requests[1]?.requestId)
   })
+})
+
+it('unions Pi toolResult durations during a question without spanning prompts', () => {
+  const t = Date.parse('2026-01-01T00:00:00Z')
+  const line = (time: number, message: object) =>
+    JSON.stringify({
+      type: 'message',
+      id: String(time),
+      timestamp: new Date(t + time).toISOString(),
+      message,
+    })
+  const calls = ['bash', 'read', 'edit', 'ask_user'].map((name) => ({
+    type: 'toolCall',
+    id: name,
+    name,
+  }))
+  const lines = [
+    line(0, { role: 'user' }),
+    line(1000, {
+      role: 'assistant',
+      content: calls,
+      timestamp: t,
+      usage: { input: 1 },
+      stopReason: 'toolUse',
+    }),
+    ...calls.map(({ name }) => {
+      const durationMs = name === 'ask_user' ? 7200000 : 10000
+      return line(1000 + durationMs, {
+        role: 'toolResult',
+        toolCallId: name,
+        toolName: name,
+        durationMs,
+      })
+    }),
+    line(7203000, {
+      role: 'assistant',
+      timestamp: t + 7201000,
+      usage: { output: 1 },
+      stopReason: 'stop',
+    }),
+    line(8000000, { role: 'user' }),
+    line(8000000, { role: 'assistant', usage: { output: 1 }, stopReason: 'stop' }),
+  ]
+  const { turns } = extractTurnsFromPiSession(parsePiSessionContent(lines.join('\n')))
+  assert.equal(turns.length, 2)
+  assert.equal(turns[0]?.durationMs, 13000)
+  assert.equal(turns[0]?.durationSource, 'derived')
+  assert.equal(turns[1]?.durationSource, 'unknown')
+  assert.equal(turns[1]?.requests[0]?.durationMs, 0)
 })

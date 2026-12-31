@@ -1,5 +1,4 @@
 import type {
-  TelemetryRealtimeIngestInput,
   TelemetryTurnIngestInput,
 } from '@toktaken/shared'
 
@@ -12,6 +11,7 @@ export interface ReporterPaths {
   spoolDir: string
   deadLetterDir: string
   cursorDir: string
+  scanStateDir: string
   realtimeCursorDir: string
   relaySocketPath: string
   logDir: string
@@ -21,6 +21,9 @@ export interface ReporterPaths {
 export interface StoredUpstreamConfig {
   /** Stable unique identifier (e.g. "default", "prod", "staging", "local") */
   name: string
+  /** Random local binding for privacy keys, stable across URL and credential changes. */
+  localId?: string
+  privacy?: { projectNameMode?: string }
   /** TokTaken API base URL */
   apiUrl: string
   /** Device ingestion key for this upstream */
@@ -39,10 +42,13 @@ export interface StoredReporterConfig {
   debug?: boolean
   timeoutMs?: number
   harnessOptions?: Record<string, Record<string, unknown>>
+  localProfiles?: Record<string, { localId: string; privacy: { projectNameMode: string } }>
 }
 
 export interface ResolvedUpstreamConfig {
   name: string
+  localId?: string
+  projectNameMode?: string
   apiUrl: string
   deviceKey: string | null
   enabled: boolean
@@ -89,21 +95,20 @@ export interface SpoolTargetDelivery {
 }
 
 export interface SpoolEntry {
+  upstreamId?: string
   id: string
   harness: HarnessId
   createdAt: string
   attempts: number
   lastAttemptAt?: string
   lastError?: string
-  /**
-   * Optional per-upstream delivery state map for multi-upstream fan-out.
-   * When omitted (legacy spool files), all enabled upstreams are treated as pending.
-   */
+  /** Exactly one upstream owns each V2 payload. */
   deliveries?: Record<string, SpoolTargetDelivery>
   payload: TelemetryTurnIngestInput
 }
 
 export interface UpstreamFlushSummary {
+  pauseReason?: 'E_CLIENT_UPGRADE_REQUIRED' | 'E_INVALID_PROJECT_NAME_MODE'
   name: string
   apiUrl: string
   sent: number
@@ -116,9 +121,9 @@ export interface UpstreamFlushSummary {
 export interface FlushProgress {
   /** Number of due spool entries processed so far in this flush */
   completed: number
-  /** Total number of due spool entries targeted by this flush */
+  /** Due entries discovered through the current page. Final total at completion. */
   total: number
-  /** Remaining entries yet to be processed in this flush */
+  /** Discovered entries still to be processed. */
   remaining: number
   sent: number
   duplicates: number
@@ -176,7 +181,7 @@ export interface HarnessHookOutput {
   /** Cursor updates to persist once turns are accepted into spool/API */
   cursorUpdates?: SessionCursor[]
   /** Optional real-time request-level telemetry pulses extracted mid-turn */
-  realtime?: TelemetryRealtimeIngestInput[]
+  realtime?: import('./wire.js').LocalPulse[]
   /** Optional incremental byte-offset cursors for real-time transcript readers */
   realtimeCursorUpdates?: RealtimeFileCursor[]
 }
@@ -191,6 +196,10 @@ export interface HarnessSyncProgress {
 }
 
 export interface HarnessSyncOptions {
+  /** Maximum independent file reads in flight, default 4, clamped to 1–16. */
+  concurrency?: number
+  /** Provided only for full-history scans. Adapters stage, the sync runner commits. */
+  scanState?: import('./scan-state.js').FileScanState
   since?: Date
   sessionId?: string
   dataDir?: string
@@ -199,10 +208,25 @@ export interface HarnessSyncOptions {
   onProgress?: (progress: HarnessSyncProgress) => void
 }
 
-export interface HarnessSyncOutput {
+/** One complete session (including its subagents), or a progress-only increment.
+ * Publish a session cursor only with its final turns, never with an unfinished prefix.
+ */
+export interface HarnessSessionBatch {
+  skippedReason?: string
   turns: TelemetryTurnIngestInput[]
   scannedSessions: number
   cursorUpdates: SessionCursor[]
+  /** Other sources in this stream may share these watermarks. Commit after exhaustion. */
+  sharedCursors?: boolean
+  /** Watermarks valid only for this date-filtered scan. */
+  partialCursorUpdates?: SessionCursor[]
+}
+
+export type HarnessSyncOutput = HarnessSessionBatch
+
+export interface HarnessSyncDeps {
+  cursorStore: CursorStoreLike
+  logger: ReporterLogger
 }
 
 export interface HarnessInstallOptions {
@@ -257,6 +281,8 @@ export interface HarnessStatusInfo {
 }
 
 export interface HarnessAdapter {
+  /** Historical import only. Exclude from hook/plugin installation flows. */
+  readonly syncOnly?: boolean
   /** Stable identifier reported in TelemetryTurnIngestInput.harness (e.g. "antigravity-cli") */
   readonly id: HarnessId
   /** Optional CLI aliases that resolve to this adapter (e.g. "codex-cli", "codex-app" -> "codex") */
@@ -277,10 +303,12 @@ export interface HarnessAdapter {
   uninstall(options?: { targetDir?: string }): Promise<HarnessUninstallResult>
   /** Handle a live lifecycle hook invocation triggered by the harness */
   handleHook(ctx: HarnessHookContext): Promise<HarnessHookOutput>
+  /** Pull one session at a time. Consumers can stop early with iterator.return(). */
+  streamTurns?(options: HarnessSyncOptions, deps: HarnessSyncDeps): AsyncIterable<HarnessSessionBatch>
   /** Optional offline/backfill scan of local harness transcripts/logs */
   collectTurns?(
     options: HarnessSyncOptions,
-    deps: { cursorStore: CursorStoreLike; logger: ReporterLogger }
+    deps: HarnessSyncDeps
   ): Promise<HarnessSyncOutput>
 }
 

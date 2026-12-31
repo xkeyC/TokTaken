@@ -1,16 +1,16 @@
+import { LocalState } from './local-state.js'
 import crypto from 'node:crypto'
 import { mkdir, readFile, rename, stat, writeFile } from 'node:fs/promises'
 import path from 'node:path'
-import type {
-  CursorStoreLike,
-  HarnessCursorState,
-  HarnessId,
-  SessionCursor,
-} from './types.js'
+import { withFileLock } from './file-lock.js'
+import type { CursorStoreLike, HarnessCursorState, HarnessId, SessionCursor } from './types.js'
 
 export const DEFAULT_MAX_SESSIONS_PER_HARNESS = 50_000
 
 export interface FileCursorStoreOptions {
+  configDir?: string
+  /** Isolate date-filtered progress from durable full-history watermarks. */
+  since?: Date
   /** Maximum session cursors retained per harness (<= 0 or Infinity disables pruning). Default: 50,000. */
   maxSessionsPerHarness?: number
 }
@@ -27,14 +27,17 @@ interface CachedCursorState {
  * offline sync never re-report already-ingested steps.
  */
 export class FileCursorStore implements CursorStoreLike {
+  readonly storage: LocalState
   private readonly cursorDir: string
+  private readonly sinceMs: number | undefined
   private readonly maxSessionsPerHarness: number
   private readonly readCache = new Map<string, CachedCursorState>()
 
   constructor(cursorDir: string, options: FileCursorStoreOptions = {}) {
-    this.cursorDir = cursorDir
-    this.maxSessionsPerHarness =
-      options.maxSessionsPerHarness ?? DEFAULT_MAX_SESSIONS_PER_HARNESS
+    this.sinceMs = options.since?.getTime()
+    this.storage = new LocalState(options.configDir ?? cursorDir)
+    this.cursorDir = options.since ? path.join(cursorDir, 'partial') : cursorDir
+    this.maxSessionsPerHarness = options.maxSessionsPerHarness ?? DEFAULT_MAX_SESSIONS_PER_HARNESS
   }
 
   async getSession(harness: HarnessId, sessionId: string): Promise<SessionCursor | null> {
@@ -42,18 +45,42 @@ export class FileCursorStore implements CursorStoreLike {
     return state.sessions[sessionId] ?? null
   }
 
+  /** Read one coherent snapshot when checking many cached files or database sessions. */
+  async snapshot(harness: HarnessId): Promise<Readonly<Record<string, SessionCursor>>> {
+    return (await this.readStateFromDisk(harness)).sessions
+  }
+
+  /** Discard stale file offsets without undoing a newer concurrent hook commit. */
+  async resetSessions(harness: HarnessId, stale: readonly SessionCursor[]): Promise<void> {
+    if (!stale.length) return
+    await withFileLock(`${this.filePathFor(harness)}.lock`, async () => {
+      const state = await this.readStateFromDisk(harness)
+      let changed = false
+      for (const cursor of stale) {
+        const live = state.sessions[cursor.sessionId]
+        if (live?.lastStepIndex !== cursor.lastStepIndex || live.updatedAt !== cursor.updatedAt)
+          continue
+        delete state.sessions[cursor.sessionId]
+        changed = true
+      }
+      if (changed) await this.writeState(harness, state)
+    })
+  }
+
   async setSessions(harness: HarnessId, cursors: readonly SessionCursor[]): Promise<void> {
     if (cursors.length === 0) return
-    // Always read fresh from disk before read-modify-write so concurrent hook processes never lose updates.
-    const state = await this.readStateFromDisk(harness)
-    for (const cursor of cursors) {
-      const existing = state.sessions[cursor.sessionId]
-      if (!existing || cursor.lastStepIndex >= existing.lastStepIndex) {
-        state.sessions[cursor.sessionId] = cursor
+    // Serialize read-modify-write across concurrent hook processes via an exclusive lock.
+    await withFileLock(`${this.filePathFor(harness)}.lock`, async () => {
+      const state = await this.readStateFromDisk(harness)
+      for (const cursor of cursors) {
+        const existing = state.sessions[cursor.sessionId]
+        if (!existing || cursor.lastStepIndex >= existing.lastStepIndex) {
+          state.sessions[cursor.sessionId] = cursor
+        }
       }
-    }
-    this.pruneOldSessions(state)
-    await this.writeState(harness, state)
+      this.pruneOldSessions(state)
+      await this.writeState(harness, state)
+    })
   }
 
   private filePathFor(harness: HarnessId): string {
@@ -91,8 +118,21 @@ export class FileCursorStore implements CursorStoreLike {
   private async readStateFromDisk(harness: HarnessId): Promise<HarnessCursorState> {
     try {
       const raw = await readFile(this.filePathFor(harness), 'utf8')
-      const parsed = JSON.parse(raw) as Partial<HarnessCursorState>
-      if (parsed && parsed.version === 1 && parsed.sessions && typeof parsed.sessions === 'object') {
+      const parsed = await this.storage.decode(raw) as Partial<HarnessCursorState> & { sinceMs?: number }
+      // Reuse a partial scan for the same or a narrower window. Widening
+      // requires a rescan. Keep only one partial file per harness, even for --since 7d.
+      if (
+        this.sinceMs !== undefined &&
+        !(typeof parsed?.sinceMs === 'number' && parsed.sinceMs <= this.sinceMs)
+      ) {
+        return { version: 1, sessions: {} }
+      }
+      if (
+        parsed &&
+        parsed.version === 1 &&
+        parsed.sessions &&
+        typeof parsed.sessions === 'object'
+      ) {
         return { version: 1, sessions: { ...parsed.sessions } }
       }
     } catch {
@@ -105,7 +145,10 @@ export class FileCursorStore implements CursorStoreLike {
     await mkdir(this.cursorDir, { recursive: true, mode: 0o700 })
     const target = this.filePathFor(harness)
     const temp = `${target}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`
-    await writeFile(temp, `${JSON.stringify(state, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 })
+    await writeFile(temp, await this.storage.encode({ ...state, sinceMs: this.sinceMs }), {
+      encoding: 'utf8',
+      mode: 0o600,
+    })
     await rename(temp, target)
     try {
       const info = await stat(target)

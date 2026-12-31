@@ -1,8 +1,10 @@
 import {
+  elapsedMs,
+  TurnActivity,
   inferProviderFromModel,
   normalizeModelIdentifier,
   resolveProjectKey,
-} from '@toktaken/harness-core'
+} from '@toktaken/harness-core/hook'
 import type {
   RequestTokenUsageInput,
   TelemetryRequestInput,
@@ -17,10 +19,6 @@ import {
   type OpenCodeSessionRecord,
   type OpenCodeTokenUsage,
 } from './types.js'
-
-/** Cap fallback timestamp-diff duration per docs/telemetry-duration.md (30 minutes). */
-const MAX_FALLBACK_DURATION_MS = 1_800_000
-const MAX_REQUEST_DURATION_MS = 3_600_000
 
 const EFFORT_VARIANTS = new Set(['none', 'low', 'medium', 'high', 'xhigh', 'max'])
 const TERMINAL_FINISHES = new Set(['stop', 'length', 'error', 'content-filter', 'unknown'])
@@ -156,8 +154,25 @@ export function extractTurnsFromOpenCodeSession(
 
   for (const [idx, seg] of segments.entries()) {
     const isLast = idx === segments.length - 1
-    const settled = seg.settled || (isLast && Boolean(session.timeIdle))
-    if (isLast && !options.finalizeLastTurn && !settled) {
+    const lastRequest = seg.requests.at(-1)
+    if (
+      isLast &&
+      session.timeIdle &&
+      session.timeIdle >= (lastRequest?.timeCompleted ?? lastRequest?.timeCreated ?? Infinity)
+    ) {
+      seg.idleMs ??= session.timeIdle
+      seg.idleOutcome ??= session.idleOutcome
+    }
+    const settled = seg.settled || seg.idleMs !== undefined
+    // Session idle alone can coincide with an unanswered question. Keep the cursor
+    // before the prompt until the tool returns or the host terminates the turn.
+    const pendingTool =
+      lastRequest?.tools?.some((tool) => tool.end === undefined) &&
+      !lastRequest.error &&
+      !TERMINAL_FINISHES.has(lastRequest.finish ?? '') &&
+      seg.idleOutcome !== 'failed' &&
+      seg.idleOutcome !== 'interrupted'
+    if (isLast && (pendingTool || (!settled && !options.finalizeLastTurn))) {
       pendingTurns += 1
       break
     }
@@ -207,24 +222,11 @@ function buildOpenCodeTurn(
   const baseTurnId = `${ctx.session.id}:${seg.anchorId}`
   const turnId = ctx.isContinuation ? `${baseTurnId}:cont:${first.seq}` : baseTurnId
 
-  let startMs = first.timeCreated
-  if (!ctx.isContinuation && seg.userCreatedMs !== undefined) {
-    if (
-      startMs === undefined ||
-      (startMs >= seg.userCreatedMs && startMs - seg.userCreatedMs <= MAX_FALLBACK_DURATION_MS)
-    ) {
-      startMs = seg.userCreatedMs
-    }
-  }
-
-  const lastMsgEndMs = last.timeCompleted ?? last.timeStreamed ?? last.timeCreated
-  let endMs = lastMsgEndMs
-  if (
-    seg.idleMs !== undefined &&
-    (endMs === undefined ||
-      (seg.idleMs >= endMs && seg.idleMs - endMs <= MAX_FALLBACK_DURATION_MS))
-  ) {
-    endMs = seg.idleMs
+  const startMs = ctx.isContinuation ? first.timeCreated : (seg.userCreatedMs ?? first.timeCreated)
+  const activity = new TurnActivity()
+  let endMs = seg.idleMs ?? startMs
+  const observe = (time: number | undefined) => {
+    if (time !== undefined && (endMs === undefined || time > endMs)) endMs = time
   }
 
   const requests: TelemetryRequestInput[] = fresh.map((msg, sequence) => {
@@ -242,14 +244,22 @@ function buildOpenCodeTurn(
       normalized.provider ?? inferProviderFromModel(normalized.model) ?? explicitProvider
 
     const reqStartMs = msg.timeCreated
-    const reqEndMs = msg.timeCompleted ?? msg.timeStreamed
-    let reqDurationMs = 0
-    if (reqStartMs !== undefined && reqEndMs !== undefined && reqEndMs >= reqStartMs) {
-      const delta = Math.round(reqEndMs - reqStartMs)
-      if (delta <= MAX_REQUEST_DURATION_MS) {
-        reqDurationMs = delta
+    // In v1 an assistant message can remain open throughout tool execution.
+    // End inference at dispatch so the envelope cannot fill a question/approval wait.
+    let reqEndMs = msg.timeCompleted
+    observe(msg.timeCompleted ?? msg.timeStreamed ?? msg.timeCreated)
+    for (const tool of msg.tools ?? []) {
+      if (tool.start >= (reqStartMs ?? 0) && (reqEndMs === undefined || tool.start < reqEndMs)) {
+        reqEndMs = tool.start
       }
+      activity.startTool(tool.id, tool.start, tool.name === 'question')
+      if (tool.end !== undefined) activity.endTool(tool.id, tool.end)
+      observe(tool.end ?? tool.start)
     }
+    const reqDurationMs = elapsedMs(reqStartMs, reqEndMs)
+    const ttftMs = elapsedMs(reqStartMs, msg.timeStreamed)
+    if (!reqDurationMs) activity.markIncomplete()
+    activity.work(reqStartMs, reqEndMs ?? msg.timeStreamed, msg.id)
 
     const reqStatus: TelemetryRequestStatus =
       msg.error?.type === 'aborted'
@@ -278,22 +288,11 @@ function buildOpenCodeTurn(
       streaming: true,
       ...(reqStartMs !== undefined ? { startedAt: new Date(reqStartMs).toISOString() } : {}),
       durationMs: reqDurationMs,
+      ...(ttftMs && (!reqDurationMs || ttftMs <= reqDurationMs) ? { ttftMs } : {}),
       usage: mapOpenCodeUsage(msg.tokens),
       ...(Object.keys(tags).length > 0 ? { tags } : {}),
     }
   })
-
-  let durationMs = 0
-  if (startMs !== undefined && endMs !== undefined && endMs >= startMs) {
-    const span = Math.round(endMs - startMs)
-    if (span > 0 && span <= MAX_FALLBACK_DURATION_MS) {
-      durationMs = span
-    }
-  }
-  if (durationMs === 0) {
-    const sumReq = requests.reduce((acc, req) => acc + req.durationMs, 0)
-    if (sumReq > 0) durationMs = sumReq
-  }
 
   const outcome = seg.idleOutcome?.toLowerCase()
   const status: TelemetryTurnStatus =
@@ -305,9 +304,7 @@ function buildOpenCodeTurn(
 
   const startedAt = startMs !== undefined ? new Date(startMs).toISOString() : undefined
   const endedAt =
-    endMs !== undefined
-      ? new Date(endMs).toISOString()
-      : startedAt ?? new Date().toISOString()
+    endMs !== undefined ? new Date(endMs).toISOString() : (startedAt ?? new Date().toISOString())
 
   const tags: Record<string, string> = {}
   if (ctx.session.parentId) tags.parentSessionId = ctx.session.parentId
@@ -322,7 +319,7 @@ function buildOpenCodeTurn(
     status,
     ...(startedAt ? { startedAt } : {}),
     endedAt,
-    durationMs,
+    ...activity.duration(startMs, endMs),
     requests,
     ...(Object.keys(tags).length > 0 ? { tags } : {}),
   }

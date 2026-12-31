@@ -27,6 +27,7 @@ export interface InvalidateDeviceOptions {
 }
 
 export interface AuthenticateDeviceOptions {
+  deferHeartbeat?: boolean
   nowMs?: number
   clientVersion?: string | null
 }
@@ -113,6 +114,7 @@ export default class DeviceAuthService {
         ? normalizeClientVersion(optionsOrNowMs.clientVersion)
         : null
 
+    const deferHeartbeat = typeof optionsOrNowMs === 'object' && optionsOrNowMs?.deferHeartbeat
     const normalizedKey = rawKey?.trim()
     if (!normalizedKey || !this.keyGenerator.isValidKeyFormat(normalizedKey)) {
       throw new InvalidDeviceKeyException()
@@ -133,7 +135,10 @@ export default class DeviceAuthService {
 
         // Best-effort, non-blocking throttled touch on cache hit; immediately persist
         // when the device reports a new/changed client version.
-        if (this.#shouldTouchLastSeen(cached.context.deviceId, nowMs, clientVersion)) {
+        if (
+          !deferHeartbeat &&
+          this.#shouldTouchLastSeen(cached.context.deviceId, nowMs, clientVersion)
+        ) {
           this.#recordTouched(cached.context.deviceId, nowMs, clientVersion)
           void this.deviceRepository
             .touchLastSeen(cached.context.deviceId, clientIp ?? null, clientVersion)
@@ -163,7 +168,7 @@ export default class DeviceAuthService {
       this.#recordClientVersion(device.id, existingRecordedVersion)
     }
 
-    if (this.#shouldTouchLastSeen(device.id, nowMs, clientVersion)) {
+    if (!deferHeartbeat && this.#shouldTouchLastSeen(device.id, nowMs, clientVersion)) {
       this.#recordTouched(device.id, nowMs, clientVersion)
       try {
         await this.deviceRepository.touchLastSeen(device.id, clientIp ?? null, clientVersion)
@@ -197,6 +202,13 @@ export default class DeviceAuthService {
     }
 
     return { ...context }
+  }
+
+  heartbeat(deviceId: string, clientIp: string | null, version: string | null) {
+    const now = Date.now()
+    if (!this.#shouldTouchLastSeen(deviceId, now, version)) return
+    this.#recordTouched(deviceId, now, version)
+    void this.deviceRepository.touchLastSeen(deviceId, clientIp, version).catch(() => {})
   }
 
   invalidateDevice(deviceId: string, options: InvalidateDeviceOptions = {}): void {

@@ -137,12 +137,12 @@ test.group('Device Authorization OAuth2 Flow API (PostgreSQL functional)', (grou
     const pollReplay = unwrapData<PollDeviceAuthSessionResponse>(pollReplayRes.body())
     assert.deepEqual(pollReplay, { status: 'exchanged' })
 
-    // 8. Polled device key works on /api/v1/ingest/turns (passes auth -> reaches validation 422)
+    // 8. Polled device key works on /api/v1/ingest/turns (passes auth -> reaches version check 426)
     const ingestRes = await client
       .post('/api/v1/ingest/turns')
       .header('Authorization', `Bearer ${pollApproved.deviceKey}`)
       .json({} as never)
-    ingestRes.assertStatus(422)
+    ingestRes.assertStatus(426)
   })
 
   test('retains legacy manual code exchange endpoint for backward compatibility', async ({

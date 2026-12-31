@@ -1,3 +1,4 @@
+import { isWireId, resolveProjectDisplayName } from '@toktaken/shared'
 import type {
   OverviewRealtimeRankingItem,
   TelemetryDimension,
@@ -8,7 +9,7 @@ import type { ModelUsageEntry } from '#services/model_pricing_service'
 
 export interface AggregateRealtimeRankingsOptions {
   points: readonly TelemetryTimeSeriesPoint[]
-  dimension: Extract<TelemetryDimension, 'deviceId' | 'projectKey' | 'ownerUserId'>
+  dimension: Extract<TelemetryDimension, 'deviceId' | 'projectId' | 'ownerUserId'>
   modelPricingService: ModelPricingService
   normalizeKey?: (rawKey: string) => string
   resolveLabel: (normalizedKey: string) => string
@@ -139,5 +140,5 @@ export function normalizeProjectRankingKey(rawKey: string): string {
 }
 
 export function formatProjectRankingLabel(normalizedKey: string): string {
-  return normalizedKey === 'unassigned' ? '未归类项目' : normalizedKey
+  return resolveProjectDisplayName(isWireId(normalizedKey) ? normalizedKey : null)
 }

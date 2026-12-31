@@ -46,6 +46,62 @@ export function formatProgressCount(value: number): string {
   return Math.max(0, Math.round(value)).toLocaleString('en-US')
 }
 
+export function formatDeterminateBar(
+  percent: number,
+  barWidth: number,
+  ui: CliUi,
+  options: { incomplete?: boolean } = {}
+): string {
+  const safeWidth = Math.max(4, Math.round(barWidth))
+  const clampedPct = Math.min(100, Math.max(0, Math.round(percent)))
+  const filledCount = Math.min(safeWidth, Math.max(0, Math.round((clampedPct / 100) * safeWidth)))
+  const emptyCount = Math.max(0, safeWidth - filledCount)
+
+  const filledPart = '█'.repeat(filledCount)
+  const emptyPart = '░'.repeat(emptyCount)
+  const paintedFilled =
+    filledCount === 0
+      ? ''
+      : options.incomplete
+        ? ui.yellow(filledPart)
+        : clampedPct >= 100
+          ? ui.green(filledPart)
+          : ui.cyan(filledPart)
+  return `${paintedFilled}${emptyCount > 0 ? ui.dim(emptyPart) : ''}`
+}
+
+/**
+ * Renders an M3-style indeterminate streaming progress bar whose highlight pulse
+ * glides continuously left-to-right across a dim track while total volume is unknown.
+ */
+export function formatIndeterminateBar(
+  barWidth: number,
+  tick: number,
+  ui: CliUi,
+  options: { active?: boolean } = {}
+): string {
+  const safeWidth = Math.max(4, Math.round(barWidth))
+  if (options.active === false) {
+    return ui.dim('░'.repeat(safeWidth))
+  }
+  const pulseWidth = Math.max(2, Math.min(safeWidth - 1, Math.round(safeWidth * 0.3)))
+  const cycle = safeWidth + pulseWidth - 1
+  const step = ((Math.floor(tick) % cycle) + cycle) % cycle
+  const start = step - pulseWidth + 1
+  const end = start + pulseWidth
+
+  const leftEmpty = Math.max(0, Math.min(safeWidth, start))
+  const clampedStart = Math.max(0, start)
+  const clampedEnd = Math.max(clampedStart, Math.min(safeWidth, end))
+  const activeLen = clampedEnd - clampedStart
+  const rightEmpty = Math.max(0, safeWidth - clampedEnd)
+
+  const leftPart = leftEmpty > 0 ? ui.dim('░'.repeat(leftEmpty)) : ''
+  const pulsePart = activeLen > 0 ? ui.cyan('█'.repeat(activeLen)) : ''
+  const rightPart = rightEmpty > 0 ? ui.dim('░'.repeat(rightEmpty)) : ''
+  return `${leftPart}${pulsePart}${rightPart}`
+}
+
 /**
  * Formats a single framed progress bar row guaranteed to stay on ONE line so
  * live TTY overwrites (`\r\x1b[2K`) never leave ghost wrapped rows behind.
@@ -86,20 +142,9 @@ export function formatProgressBarRow(options: ProgressBarFormatOptions): string 
   const availableForBar =
     innerWidth - displayWidth(leftPad) - actualLabelWidth - 4 - displayWidth(statsPlain)
   const barWidth = Math.max(6, Math.min(options.barWidth ?? 20, availableForBar))
-  const filledCount = Math.min(barWidth, Math.max(0, Math.round((snap.percent / 100) * barWidth)))
-  const emptyCount = Math.max(0, barWidth - filledCount)
-
-  const filledPart = '█'.repeat(filledCount)
-  const emptyPart = '░'.repeat(emptyCount)
-  const paintedFilled =
-    filledCount === 0
-      ? ''
-      : options.incomplete
-        ? ui.yellow(filledPart)
-        : snap.percent >= 100
-          ? ui.green(filledPart)
-          : ui.cyan(filledPart)
-  const bar = `${paintedFilled}${emptyCount > 0 ? ui.dim(emptyPart) : ''}`
+  const bar = formatDeterminateBar(snap.percent, barWidth, ui, {
+    ...(options.incomplete ? { incomplete: true } : {}),
+  })
 
   const content = `${leftPad}${ui.bold(safeLabel)}  ${bar}  ${statsStyled}`
   return ui.railLine(content)

@@ -1,3 +1,4 @@
+import type { LocalPulse } from '@toktaken/harness-core/hook'
 import { execFile } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { chmod, mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
@@ -6,37 +7,41 @@ import path from 'node:path'
 import { promisify } from 'node:util'
 import {
   buildWindowsRunner,
+  collectSessionBatches,
   evaluatePluginVersionStatus,
   extractPluginVersionFromContent,
-  identifyHookRuntime,
   formatPluginVersionDetail,
   formatShellPluginVersionHeader,
+  identifyHookRuntime,
   normalizeModelIdentifier,
+  orderedMap,
   readIncrementalJsonlLines,
   resolvePackageVersion,
   resolvePluginVersion,
   resolveProjectKey,
+  scanDigest,
+  sessionBatch,
+  sqliteFiles,
   toNonNegativeInt,
   toValidIsoTimestamp,
-  type CursorStoreLike,
   type HarnessAdapter,
   type HarnessHookContext,
   type HarnessHookOutput,
   type HarnessInstallOptions,
   type HarnessInstallResult,
+  type HarnessSessionBatch,
   type HarnessStatusInfo,
   type HarnessStatusOptions,
+  type HarnessSyncDeps,
   type HarnessSyncOptions,
   type HarnessSyncOutput,
   type HarnessUninstallResult,
   type RealtimeFileCursor,
-  type ReporterLogger,
   type SessionCursor,
-} from '@toktaken/harness-core'
+} from '@toktaken/harness-core/hook'
 import {
   normalizeClientVersion,
   REALTIME_MAX_REQUESTS_PER_BATCH,
-  type TelemetryRealtimeIngestInput,
   type TelemetryRealtimeRequestItem,
 } from '@toktaken/shared'
 import {
@@ -73,6 +78,7 @@ interface AntigravityProfileTarget {
  */
 export class AntigravityHarnessAdapter implements HarnessAdapter {
   readonly id: string
+  readonly aliases = ['antigravity'] as const
   readonly displayName: string
   readonly description: string
   readonly supportedEvents = ['Stop', 'PostInvocation'] as const
@@ -404,6 +410,7 @@ export class AntigravityHarnessAdapter implements HarnessAdapter {
         : {}),
       ...(payload.terminationReason ? { latestTerminationReason: payload.terminationReason } : {}),
       latestEndedAtIso: ctx.now.toISOString(),
+      deferLatest: payload.continuationActive === true || payload.fullyIdle === false,
       sqliteEnrichments,
     })
 
@@ -513,9 +520,10 @@ export class AntigravityHarnessAdapter implements HarnessAdapter {
 
     const projectKey = resolveProjectKey(payload.workspacePaths, payload.cwd)
     const allItems = Array.from(itemsById.values())
-    const realtime: TelemetryRealtimeIngestInput[] = []
+    const realtime: LocalPulse[] = []
     for (let i = 0; i < allItems.length; i += REALTIME_MAX_REQUESTS_PER_BATCH) {
       realtime.push({
+        sessionId: conversationId,
         harness: this.id,
         ...(projectKey ? { projectKey } : {}),
         requests: allItems.slice(i, i + REALTIME_MAX_REQUESTS_PER_BATCH),
@@ -541,34 +549,38 @@ export class AntigravityHarnessAdapter implements HarnessAdapter {
 
   async collectTurns(
     options: HarnessSyncOptions,
-    deps: { cursorStore: CursorStoreLike; logger: ReporterLogger }
+    deps: HarnessSyncDeps
   ): Promise<HarnessSyncOutput> {
+    return collectSessionBatches(this.streamTurns(options, deps))
+  }
+
+  async *streamTurns(
+    options: HarnessSyncOptions,
+    deps: HarnessSyncDeps
+  ): AsyncGenerator<HarnessSessionBatch> {
     const dataDirs = options.dataDir
       ? [path.resolve(options.dataDir)]
       : (await this.discoverProfiles()).map((profile) => profile.dataDir)
 
     const version = await this.detectBinaryVersion()
-    const allTurns: HarnessSyncOutput['turns'] = []
-    const cursorUpdates: SessionCursor[] = []
     const seenConversations = new Set<string>()
-    let scannedSessions = 0
+    let turnsFound = 0
 
     interface DiscoveredConversation {
       dataDir: string
       conversationId: string
       transcriptPath: string
-      summariesMap: Awaited<ReturnType<typeof readConversationSummariesMetadata>>
+      summariesPath: string
     }
 
     const candidates: DiscoveredConversation[] = []
+    const summaries = new Map<string, ReturnType<typeof readConversationSummariesMetadata>>()
     for (const dataDir of dataDirs) {
       const brainDir = path.join(dataDir, 'brain')
       if (!existsSync(brainDir)) continue
 
-      const [entries, summariesMap] = await Promise.all([
-        readdir(brainDir, { withFileTypes: true }),
-        readConversationSummariesMetadata(path.join(dataDir, 'conversation_summaries.db')),
-      ])
+      const entries = await readdir(brainDir, { withFileTypes: true })
+      const summariesPath = path.join(dataDir, 'conversation_summaries.db')
 
       for (const entry of entries) {
         if (!entry.isDirectory()) continue
@@ -586,7 +598,7 @@ export class AntigravityHarnessAdapter implements HarnessAdapter {
         if (!existsSync(transcriptPath)) continue
 
         seenConversations.add(conversationId)
-        candidates.push({ dataDir, conversationId, transcriptPath, summariesMap })
+        candidates.push({ dataDir, conversationId, transcriptPath, summariesPath })
       }
     }
 
@@ -595,80 +607,97 @@ export class AntigravityHarnessAdapter implements HarnessAdapter {
       options.onProgress?.({ completed: 0, total: totalCandidates, turnsFound: 0 })
     }
 
-    for (const [idx, candidate] of candidates.entries()) {
-      const { dataDir, conversationId, transcriptPath, summariesMap } = candidate
-      try {
-        if (options.since) {
-          const fileStat = await stat(transcriptPath).catch(() => null)
-          if (fileStat && fileStat.mtime < options.since) {
-            continue
-          }
+    const batches = orderedMap(candidates, options.concurrency, async (candidate) => {
+      const { dataDir, conversationId, transcriptPath, summariesPath } = candidate
+      const cursorUpdates: SessionCursor[] = []
+      if (options.since) {
+        const fileStat = await stat(transcriptPath).catch(() => null)
+        if (fileStat && fileStat.mtime < options.since) {
+          return sessionBatch(options.since, [], [], 0)
         }
+      }
 
-        scannedSessions += 1
-        const steps = await parseTranscriptFile(transcriptPath)
-        if (steps.length === 0) continue
+      const dbPath = path.join(dataDir, 'conversations', conversationId + '.db')
+      const scan = await options.scanState?.inspect(
+        transcriptPath,
+        [...sqliteFiles(dbPath), ...sqliteFiles(summariesPath)],
+        'enriched'
+      )
+      if (scan?.mode === 'skip') return sessionBatch(options.since)
+      const steps = await parseTranscriptFile(transcriptPath)
+      if (steps.length === 0) return sessionBatch(options.since)
 
-        const dbPath = path.join(dataDir, 'conversations', `${conversationId}.db`)
-        const [sqliteEnrichments, cursor] = await Promise.all([
-          readConversationStepEnrichments(dbPath),
-          options.includeReported
-            ? Promise.resolve(null)
-            : deps.cursorStore.getSession(this.id, conversationId),
-        ])
+      // A summary database is shared by every conversation in a profile.
+      // Query once per observed revision, and only after a cache miss.
+      const summaryKey = summariesPath + ':' + (scan?.dependencyKey(-3) ?? '')
+      if (!summaries.has(summaryKey)) {
+        summaries.set(summaryKey, readConversationSummariesMetadata(summariesPath))
+      }
+      const [sqliteEnrichments, summariesMap] = await Promise.all([
+        readConversationStepEnrichments(dbPath),
+        summaries.get(summaryKey)!,
+      ])
+      const summaryMeta = summariesMap.get(conversationId)
+      const prefix = (step: number) =>
+        scanDigest(
+          JSON.stringify([summaryMeta, [...sqliteEnrichments].filter(([index]) => index <= step)])
+        )
+      const prior = scan?.previous?.cursors[0]
+      const changed = Boolean(
+        prior?.prefix && prior.step !== null && prefix(prior.step) !== prior.prefix
+      )
+      const cursor = options.includeReported
+        ? null
+        : await (scan?.cursor(conversationId, changed) ??
+            deps.cursorStore.getSession(this.id, conversationId))
+      const projectKey = resolveProjectKey(summaryMeta?.workspacePaths)
 
-        const summaryMeta = summariesMap.get(conversationId)
-        const projectKey = resolveProjectKey(summaryMeta?.workspacePaths)
+      const extracted = extractTurnsFromSteps(steps, {
+        conversationId,
+        harness: this.id,
+        ...(version ? { harnessVersion: version } : {}),
+        ...(projectKey ? { projectKey } : {}),
+        ...(summaryMeta?.parentConversationId
+          ? { parentConversationId: summaryMeta.parentConversationId }
+          : {}),
+        ...(summaryMeta?.agentName ? { subagentRole: summaryMeta.agentName } : {}),
+        ...(cursor ? { afterStepIndex: cursor.lastStepIndex } : {}),
+        sqliteEnrichments,
+      })
 
-        const extracted = extractTurnsFromSteps(steps, {
-          conversationId,
-          harness: this.id,
-          ...(version ? { harnessVersion: version } : {}),
-          ...(projectKey ? { projectKey } : {}),
-          ...(summaryMeta?.parentConversationId
-            ? { parentConversationId: summaryMeta.parentConversationId }
-            : {}),
-          ...(summaryMeta?.agentName ? { subagentRole: summaryMeta.agentName } : {}),
-          ...(cursor ? { afterStepIndex: cursor.lastStepIndex } : {}),
-          sqliteEnrichments,
-        })
+      const filteredTurns = options.since
+        ? extracted.turns.filter((turn) => Date.parse(turn.endedAt) >= options.since!.getTime())
+        : extracted.turns
 
-        const filteredTurns = options.since
-          ? extracted.turns.filter((turn) => Date.parse(turn.endedAt) >= options.since!.getTime())
-          : extracted.turns
-
-        if (filteredTurns.length > 0) {
-          allTurns.push(...filteredTurns)
-        }
-
-        if (extracted.highestReportedStepIndex !== null) {
-          const lastTurn = extracted.turns[extracted.turns.length - 1]
-          cursorUpdates.push({
-            sessionId: conversationId,
-            lastStepIndex: extracted.highestReportedStepIndex,
-            ...(lastTurn ? { lastTurnId: lastTurn.turnId } : {}),
-            updatedAt: new Date().toISOString(),
-          })
-        }
-      } finally {
-        options.onProgress?.({
-          completed: idx + 1,
-          total: totalCandidates,
-          turnsFound: allTurns.length,
+      if (extracted.highestReportedStepIndex !== null) {
+        const lastTurn = extracted.turns[extracted.turns.length - 1]
+        cursorUpdates.push({
+          sessionId: conversationId,
+          lastStepIndex: extracted.highestReportedStepIndex,
+          ...(lastTurn ? { lastTurnId: lastTurn.turnId } : {}),
+          updatedAt: new Date().toISOString(),
         })
       }
-    }
-
-    deps.logger.debug('Collected Antigravity turns during sync', {
-      harness: this.id,
-      scannedSessions,
-      turns: allTurns.length,
+      const update = extracted.turns.length ? cursorUpdates.at(-1) : undefined
+      const step = (update ?? cursor)?.lastStepIndex
+      await scan?.stage(
+        [
+          {
+            sessionId: conversationId,
+            cursor,
+            update,
+            ...(step !== undefined ? { prefix: prefix(step) } : {}),
+          },
+        ],
+        Boolean(extracted.pending)
+      )
+      return sessionBatch(options.since, filteredTurns, cursorUpdates)
     })
-
-    return {
-      turns: allTurns,
-      scannedSessions,
-      cursorUpdates,
+    let completed = 0
+    for await (const batch of batches) {
+      turnsFound += batch.turns.length
+      options.onProgress?.({ completed: ++completed, total: totalCandidates, turnsFound })
+      yield batch
     }
   }
 

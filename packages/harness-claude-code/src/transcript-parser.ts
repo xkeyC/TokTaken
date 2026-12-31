@@ -1,5 +1,13 @@
-import { readFile } from 'node:fs/promises'
-import { normalizeModelIdentifier, toValidIsoTimestamp } from '@toktaken/harness-core'
+import { open, readFile } from 'node:fs/promises'
+import {
+  elapsedMs,
+  scanDigest,
+  type TranscriptAnchor,
+  estimateGapMs,
+  normalizeModelIdentifier,
+  toValidIsoTimestamp,
+  TurnActivity,
+} from '@toktaken/harness-core/hook'
 import type {
   CacheWriteTier,
   RequestTokenUsageInput,
@@ -10,7 +18,6 @@ import type {
 } from '@toktaken/shared'
 import type { ClaudeCodeTranscriptEntry, ClaudeCodeUsage } from './types.js'
 
-const MAX_REQUEST_DURATION_MS = 3_600_000
 const SYNTHETIC_MODEL = '<synthetic>'
 const INTERRUPT_PREFIX = '[Request interrupted by user'
 const TERMINAL_STOP_REASONS = new Set(['end_turn', 'stop_sequence', 'max_tokens', 'refusal'])
@@ -28,7 +35,7 @@ export interface TranscriptLine {
 }
 
 /** Parses JSONL content, skipping blank/malformed/partial lines while preserving physical line indices. */
-export function parseTranscriptContent(raw: string): TranscriptLine[] {
+export function parseTranscriptContent(raw: string, firstLine = 0): TranscriptLine[] {
   const out: TranscriptLine[] = []
   for (const [index, line] of raw.split('\n').entries()) {
     const trimmed = line.trim()
@@ -36,7 +43,7 @@ export function parseTranscriptContent(raw: string): TranscriptLine[] {
     try {
       const parsed = JSON.parse(trimmed) as unknown
       if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-        out.push({ index, entry: parsed as ClaudeCodeTranscriptEntry })
+        out.push({ index: firstLine + index, entry: parsed as ClaudeCodeTranscriptEntry })
       }
     } catch {
       // Malformed or partially-written line: skip.
@@ -50,6 +57,37 @@ export async function parseTranscriptFile(filePath: string): Promise<TranscriptL
     return parseTranscriptContent(await readFile(filePath, 'utf8'))
   } catch {
     return []
+  }
+}
+
+/** Seek on bytes, never JS string length. Keep absolute line indices for fallback IDs. */
+export async function readTranscriptWindow(filePath: string, anchor?: TranscriptAnchor) {
+  const offset = anchor?.offset ?? 0
+  const firstLine = anchor?.line ?? 0
+  const file = await open(filePath, 'r')
+  try {
+    const chunks: Buffer[] = []
+    for await (const chunk of file.createReadStream({ start: offset, autoClose: false })) {
+      chunks.push(chunk as Buffer)
+    }
+    const raw = Buffer.concat(chunks)
+    return {
+      bytes: raw.length,
+      lines: parseTranscriptContent(raw.toString('utf8'), firstLine),
+      anchorAt(line: number) {
+        let start = 0
+        for (let i = firstLine; i < line; i++) {
+          const end = raw.indexOf(10, start)
+          if (end === -1) return undefined
+          start = end + 1
+        }
+        const slice = raw.subarray(start, start + 4096)
+        if (!slice.length) return undefined
+        return { offset: offset + start, line, length: slice.length, digest: scanDigest(slice) }
+      },
+    }
+  } finally {
+    await file.close()
   }
 }
 
@@ -78,6 +116,8 @@ export interface ExtractClaudeTurnsResult {
   highestReportedLineIndex: number | null
   /** Number of trailing turns still in progress (0 or 1). */
   pendingTurns: number
+  /** Physical prompt line of the final segment, including an unfinished one. */
+  anchorLine?: number
   /** Spawned subagent agentId -> turnId of the main turn that launched it. */
   agentTurnLinks: Map<string, string>
   /** Turn ID of the most recent (possibly still running) turn segment. */
@@ -97,9 +137,11 @@ interface RequestDraft {
   sidechain: boolean
   /** Timestamp of the entry that preceded this request (prompt / tool result / previous response). */
   prevTs: string | undefined
+  apiStart: string | undefined
 }
 
 interface TurnSegment {
+  resumeLine: number
   anchorLine: number
   anchorUuid: string | undefined
   startedAt: string | undefined
@@ -108,12 +150,12 @@ interface TurnSegment {
   endTs: string | undefined
   requests: RequestDraft[]
   byKey: Map<string, RequestDraft>
-  turnDurationMs: number | undefined
+  activity: TurnActivity
+  apiRequests: Map<string, string>
   hasTurnDuration: boolean
   cancelled: boolean
   errored: boolean
   agentIds: string[]
-  turnIndex: number | undefined
 }
 
 export function extractTurnsFromTranscript(
@@ -137,7 +179,7 @@ export function extractTurnsFromTranscript(
 
   for (const [i, seg] of segments.entries()) {
     const isLast = i === segments.length - 1
-    if (isLast && !options.finalizeLastTurn && !isSegmentSettled(seg)) {
+    if (isLast && (!options.finalizeLastTurn || seg.activity.pending) && !isSegmentSettled(seg)) {
       pendingTurns += 1
       break
     }
@@ -155,6 +197,7 @@ export function extractTurnsFromTranscript(
     turns,
     highestReportedLineIndex: highest,
     pendingTurns,
+    ...(latest ? { anchorLine: latest.resumeLine } : {}),
     agentTurnLinks,
     latestTurnId: latest ? turnIdOf(latest) : undefined,
   }
@@ -193,10 +236,10 @@ function classifyUserEntry(entry: ClaudeCodeTranscriptEntry): UserEntryKind {
 function newSegment(
   anchorLine: number,
   anchorUuid: string | undefined,
-  startedAt: string | undefined,
-  turnIndex: number | undefined
+  startedAt: string | undefined
 ): TurnSegment {
   return {
+    resumeLine: anchorLine,
     anchorLine,
     anchorUuid,
     startedAt,
@@ -205,12 +248,12 @@ function newSegment(
     endTs: undefined,
     requests: [],
     byKey: new Map(),
-    turnDurationMs: undefined,
+    activity: new TurnActivity(),
+    apiRequests: new Map(),
     hasTurnDuration: false,
     cancelled: false,
     errored: false,
     agentIds: [],
-    turnIndex,
   }
 }
 
@@ -244,23 +287,32 @@ function segmentTranscript(
     }
     const ts = toValidIsoTimestamp(entry.timestamp)
 
+    if (entry.type === 'api-request' && current && entry.id && ts) {
+      current.apiRequests.set(entry.id, ts)
+      continue
+    }
     if (entry.type === 'user') {
       const kind = classifyUserEntry(entry)
       const sidechainInMain = !isSubagentFile && entry.isSidechain === true
       if (kind === 'prompt' && !sidechainInMain) {
-        const turnIndex =
-          typeof entry.turnPosition?.turnIndex === 'number' ? entry.turnPosition.turnIndex : undefined
-        const sameTurn =
-          current !== undefined && turnIndex !== undefined && current.turnIndex === turnIndex
-        if (!sameTurn) {
-          current = newSegment(index, entry.uuid, ts, turnIndex)
-          segments.push(current)
-          if (ts) lastTs = ts
-          continue
-        }
+        current = newSegment(index, entry.uuid, ts)
+        segments.push(current)
+        lastTs = ts
+        continue
       }
       if (current) {
         if (kind === 'interrupt') current.cancelled = true
+        const human = entry.permissionDecision?.source === 'user'
+        const ids = new Set<string>()
+        if (entry.sourceToolUseID) ids.add(entry.sourceToolUseID)
+        if (Array.isArray(entry.message?.content)) {
+          for (const block of entry.message.content) {
+            if (block?.type === 'tool_result' && typeof block.tool_use_id === 'string')
+              ids.add(block.tool_use_id)
+          }
+        }
+        for (const id of ids) current.activity.endTool(id, ts, undefined, human)
+        if (human) current.activity.markIncomplete()
         const agentId = readSpawnedAgentId(entry.toolUseResult)
         if (agentId && !current.agentIds.includes(agentId)) current.agentIds.push(agentId)
         current.lastLine = index
@@ -274,7 +326,10 @@ function segmentTranscript(
       const message = entry.message
       if (!message) continue
       if (!current) {
-        current = newSegment(index, entry.uuid, ts, undefined)
+        current = newSegment(index, entry.uuid, ts)
+        // An implicit first turn can inherit a timestamp from a preceding meta
+        // entry. Keep that context without changing the assistant's fallback ID.
+        current.resumeLine = lines[0]!.index
         segments.push(current)
       }
       current.lastLine = index
@@ -282,6 +337,16 @@ function segmentTranscript(
         current.errored = true
         if (ts) lastTs = ts
         continue
+      }
+      // Only tools already pending before this response can obscure its start.
+      const prevTs = current.activity.pending ? undefined : lastTs
+      if (Array.isArray(message.content)) {
+        for (const block of message.content) {
+          if (block?.type === 'tool_use' && typeof block.id === 'string') {
+            const human = block.name === 'AskUserQuestion' || block.name === 'ExitPlanMode'
+            current.activity.startTool(block.id, ts, human)
+          }
+        }
       }
       // A subsequent real billed request means any earlier synthetic API error recovered.
       current.errored = false
@@ -299,7 +364,8 @@ function segmentTranscript(
           stopReason: message.stop_reason ?? undefined,
           effort: readEffort(entry),
           sidechain: entry.isSidechain === true,
-          prevTs: lastTs,
+          prevTs,
+          apiStart: entry.requestRef ? current.apiRequests.get(entry.requestRef) : undefined,
         }
         current.byKey.set(key, draft)
         current.requests.push(draft)
@@ -320,10 +386,10 @@ function segmentTranscript(
       current.lastLine = index
       if (entry.subtype === 'turn_duration') {
         current.hasTurnDuration = true
-        if (typeof entry.durationMs === 'number' && Number.isFinite(entry.durationMs)) {
-          current.turnDurationMs = Math.max(0, Math.round(entry.durationMs))
-        }
         if (ts) current.endTs = ts
+      } else if (entry.subtype === 'api_error' && ts && entry.retryInMs !== undefined) {
+        current.activity.work(ts, Date.parse(ts) + entry.retryInMs, 'retry')
+        lastTs = undefined // scheduled backoff is not request latency
       }
       continue
     }
@@ -338,12 +404,6 @@ function isSegmentSettled(seg: TurnSegment): boolean {
   if (seg.hasTurnDuration || seg.cancelled || seg.errored) return true
   const last = seg.requests[seg.requests.length - 1]
   return Boolean(last?.stopReason && TERMINAL_STOP_REASONS.has(last.stopReason))
-}
-
-function diffMs(from: string | undefined, to: string | undefined): number | undefined {
-  if (!from || !to) return undefined
-  const delta = Date.parse(to) - Date.parse(from)
-  return Number.isFinite(delta) ? Math.max(0, Math.round(delta)) : undefined
 }
 
 function mapStopReason(raw: string | undefined): TelemetryStopReason | undefined {
@@ -385,8 +445,9 @@ function buildRequest(
   options: ExtractClaudeTurnsOptions
 ): TelemetryRequestInput {
   const normalized = normalizeModelIdentifier(draft.model ?? 'unknown', undefined, draft.effort)
-  const startedAt = draft.prevTs ?? draft.startTs
-  const durationMs = Math.min(diffMs(startedAt, draft.lastTs) ?? 0, MAX_REQUEST_DURATION_MS)
+  const startedAt =
+    draft.apiStart ?? (estimateGapMs(draft.prevTs, draft.startTs) ? draft.prevTs : draft.startTs)
+  const durationMs = elapsedMs(startedAt, draft.lastTs)
   const isCompactAgent =
     options.transcriptKind === 'subagent' && Boolean(options.agentId?.startsWith('acompact'))
   const isSubagent = options.transcriptKind === 'subagent' || draft.sidechain
@@ -432,16 +493,27 @@ function buildTurn(
   const first = fresh[0]
   const lastReq = fresh[fresh.length - 1]
   const turnId = isContinuation && first ? `${baseTurnId}:cont:${first.firstLine}` : baseTurnId
-  const startedAt = isContinuation ? (first?.prevTs ?? first?.startTs) : seg.startedAt
+  const startedAt = isContinuation
+    ? (first?.apiStart ?? first?.prevTs ?? first?.startTs)
+    : seg.startedAt
   const candidates = [seg.endTs, lastReq?.lastTs, seg.lastNonAssistantTs].filter(
     (value): value is string => Boolean(value)
   )
   const endedAt =
     candidates.sort((a, b) => Date.parse(b) - Date.parse(a))[0] ?? new Date().toISOString()
-  const durationMs =
-    !isContinuation && seg.turnDurationMs !== undefined
-      ? seg.turnDurationMs
-      : (diffMs(startedAt, endedAt) ?? 0)
+  const requests = fresh.map((draft, sequence) => {
+    const request = buildRequest(draft, sequence, options)
+    const branch = draft.messageId ?? String(draft.firstLine)
+    if (draft.apiStart) {
+      seg.activity.work(draft.apiStart, draft.lastTs, branch)
+    } else {
+      seg.activity.work(draft.startTs, draft.lastTs, branch)
+      if (request.startedAt !== draft.startTs) {
+        seg.activity.work(request.startedAt, draft.startTs, branch, true)
+      } else if (!request.durationMs) seg.activity.markIncomplete()
+    }
+    return request
+  })
   const status: TelemetryTurnStatus = seg.cancelled
     ? 'cancelled'
     : seg.errored
@@ -461,8 +533,8 @@ function buildTurn(
     status,
     ...(startedAt ? { startedAt } : {}),
     endedAt,
-    durationMs,
-    requests: fresh.map((draft, sequence) => buildRequest(draft, sequence, options)),
+    ...seg.activity.duration(startedAt, endedAt),
+    requests,
     tags,
   }
 }

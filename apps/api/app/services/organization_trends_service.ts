@@ -1,4 +1,5 @@
 import { inject } from '@adonisjs/core'
+import { LOW_CONFIDENCE_TURN_CAP_MS } from '@toktaken/shared'
 import {
   ORGANIZATION_TRENDS_BUCKET_DAYS,
   ORGANIZATION_TRENDS_WEEK_COUNT,
@@ -26,8 +27,7 @@ import { TelemetryStoreContract } from '#telemetry/contracts/telemetry_store_con
 const DAY_MS = 24 * 60 * 60 * 1000
 const TOTAL_WINDOW_DAYS = ORGANIZATION_TRENDS_WEEK_COUNT * ORGANIZATION_TRENDS_BUCKET_DAYS
 const BUCKET_SPAN_MS = ORGANIZATION_TRENDS_BUCKET_DAYS * DAY_MS
-/** Per-turn cap (30 min) applied to organization agent runtime totals to resist idle/sleep outliers. */
-export const MAX_TRENDS_TURN_DURATION_MS = 1_800_000
+export const MAX_TRENDS_TURN_DURATION_MS = LOW_CONFIDENCE_TURN_CAP_MS
 
 const REASONING_EFFORT_LABELS: Readonly<Record<string, string>> = {
   max: 'Max',

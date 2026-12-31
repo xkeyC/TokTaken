@@ -11,8 +11,8 @@ import type {
 import type ModelPricingService from '#services/model_pricing_service'
 import type { ModelUsageEntry } from '#services/model_pricing_service'
 
-const MAX_PAIR_SHARES = 4
-const MAX_EFFORT_TOP_MODELS = 3
+export const MAX_PAIR_SHARES = 4
+export const MAX_EFFORT_TOP_MODELS = 3
 
 export interface BuildPersonalModelsToolsInput {
   summary: TelemetrySummaryMetrics
@@ -20,6 +20,7 @@ export interface BuildPersonalModelsToolsInput {
   harnessBreakdowns: readonly TelemetryBreakdownItem[]
   reasoningEffortBreakdowns: readonly TelemetryBreakdownItem[]
   harnessModelBreakdowns: readonly TelemetryBreakdownItem[]
+  scatterPoints?: readonly TelemetryBreakdownItem[]
   effortModelBreakdowns: readonly TelemetryBreakdownItem[]
   harnessEffortBreakdowns: readonly TelemetryBreakdownItem[]
   modelPricingService: ModelPricingService
@@ -332,7 +333,7 @@ export function buildPersonalModelsToolsAnalytics(
     })
 
   // 3. (Harness × Model) scatter points
-  const harnessModels: PersonalHarnessModelPoint[] = harnessModelBreakdowns
+  const harnessModels: PersonalHarnessModelPoint[] = (input.scatterPoints ?? harnessModelBreakdowns)
     .filter(
       (pair) =>
         Boolean(pair.key) &&

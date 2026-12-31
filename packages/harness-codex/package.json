@@ -1,6 +1,6 @@
 {
   "name": "@toktaken/harness-codex",
-  "version": "0.3.2",
+  "version": "0.4.0",
   "description": "OpenAI Codex CLI & App harness telemetry adapter for TokTaken",
   "type": "module",
   "main": "./dist/index.js",

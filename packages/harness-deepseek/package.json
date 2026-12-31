@@ -1,0 +1,43 @@
+{
+  "name": "@toktaken/harness-deepseek",
+  "version": "0.4.0",
+  "description": "DeepSeek Harness historical telemetry adapter for TokTaken",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "files": [
+    "dist"
+  ],
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Hanmo123/TokTaken.git",
+    "directory": "packages/harness-deepseek"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "dev": "tsc -p tsconfig.json --watch",
+    "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.test.json",
+    "test": "tsc -p tsconfig.test.json && node --test dist-test/tests/**/*.test.js",
+    "clean": "rm -rf dist dist-test"
+  },
+  "dependencies": {
+    "@toktaken/harness-core": "workspace:*",
+    "@toktaken/shared": "workspace:*"
+  },
+  "devDependencies": {
+    "@types/node": "~26.6.11",
+    "typescript": "^6.0.3"
+  }
+}

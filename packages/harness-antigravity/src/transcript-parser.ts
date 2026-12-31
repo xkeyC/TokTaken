@@ -1,4 +1,5 @@
 import { readFile } from 'node:fs/promises'
+import { isTelemetryTiming } from '@toktaken/shared'
 import type {
   TelemetryRequestInput,
   TelemetryRequestStatus,
@@ -6,11 +7,14 @@ import type {
   TelemetryTurnIngestInput,
   TelemetryTurnStatus,
 } from '@toktaken/shared'
-import { normalizeModelIdentifier, toValidIsoTimestamp } from '@toktaken/harness-core'
-import type {
-  AntigravityStepSqliteEnrichment,
-  AntigravityTranscriptStep,
-} from './types.js'
+import {
+  elapsedMs,
+  estimateGapMs,
+  normalizeModelIdentifier,
+  toValidIsoTimestamp,
+  TurnActivity,
+} from '@toktaken/harness-core/hook'
+import type { AntigravityStepSqliteEnrichment, AntigravityTranscriptStep } from './types.js'
 
 export interface ExtractTurnsOptions {
   conversationId: string
@@ -30,9 +34,10 @@ export interface ExtractTurnsOptions {
   /**
    * Optional real-time completion timestamp (e.g. Stop hook `ctx.now`) used ONLY for the latest
    * segment when SQLite enrichment does not provide exact `completedAtIso`. Omit during
-   * historical backfill so turns without reliable end timestamps record `durationMs = 0`.
+   * historical backfill. Never substitute the scanner clock for missing evidence.
    */
   latestEndedAtIso?: string
+  deferLatest?: boolean
   /** Optional per-step high-precision metadata from Antigravity's conversation SQLite DB */
   sqliteEnrichments?: ReadonlyMap<number, AntigravityStepSqliteEnrichment>
 }
@@ -41,6 +46,7 @@ export interface ExtractedTurnsResult {
   turns: TelemetryTurnIngestInput[]
   highestStepIndex: number
   highestReportedStepIndex: number | null
+  pending?: boolean
 }
 
 interface RawTurnSegment {
@@ -94,9 +100,11 @@ export function extractTurnsFromSteps(
   let highestReportedStepIndex: number | null = null
 
   const lastSegmentIndex = segments.length - 1
+  let pending = false
 
   for (const [segmentIdx, segment] of segments.entries()) {
     if (segment.plannerSteps.length === 0) {
+      if (segmentIdx === lastSegmentIndex) pending = true
       continue
     }
 
@@ -111,7 +119,11 @@ export function extractTurnsFromSteps(
 
     const isContinuation = newPlannerSteps.length < segment.plannerSteps.length
     const effectiveSegment: RawTurnSegment = isContinuation
-      ? { ...segment, plannerSteps: newPlannerSteps }
+      ? {
+          ...segment,
+          steps: segment.steps.filter((step) => step.step_index >= newPlannerSteps[0]!.step_index),
+          plannerSteps: newPlannerSteps,
+        }
       : segment
 
     const lastPlannerStep = newPlannerSteps[newPlannerSteps.length - 1]
@@ -119,7 +131,22 @@ export function extractTurnsFromSteps(
 
     const isLatestSegment = segmentIdx === lastSegmentIndex
     const latestEndedAtIso = isLatestSegment ? options.latestEndedAtIso : undefined
-    const requests = buildRequestsForSegment(effectiveSegment, options, latestEndedAtIso)
+    const lastStep = segment.steps.at(-1)
+    const awaitingTool =
+      lastPlannerStep?.tool_calls?.length &&
+      lastStep?.type !== 'ERROR_MESSAGE' &&
+      mapStepStatus(lastStep?.status) === 'ok'
+    if (
+      isLatestSegment &&
+      (options.deferLatest ||
+        (!latestEndedAtIso && (lastStep?.status === 'RUNNING' || awaitingTool)))
+    ) {
+      pending = true
+      continue
+    }
+
+    const activity = new TurnActivity()
+    const requests = buildRequestsForSegment(effectiveSegment, options, activity, latestEndedAtIso)
     if (requests.length === 0) {
       continue
     }
@@ -128,11 +155,11 @@ export function extractTurnsFromSteps(
     const turnId = isContinuation
       ? `${baseTurnId}:c:${newPlannerSteps[0]!.step_index}`
       : baseTurnId
-    const parentTurnId = isContinuation ? baseTurnId : options.parentConversationId
+    const parentTurnId = isContinuation ? baseTurnId : undefined
 
     const turnTiming = computeTurnTiming(
       effectiveSegment,
-      requests,
+      activity,
       options.sqliteEnrichments,
       latestEndedAtIso
     )
@@ -146,7 +173,7 @@ export function extractTurnsFromSteps(
       tags.terminationReason = options.latestTerminationReason
     }
     if (options.parentConversationId) {
-      tags.parentConversationId = options.parentConversationId
+      tags.parentSessionId = options.parentConversationId
     }
 
     const turn: TelemetryTurnIngestInput = {
@@ -154,13 +181,11 @@ export function extractTurnsFromSteps(
       turnId,
       harness: options.harness,
       status: turnStatus,
-      endedAt: turnTiming.endedAt,
-      durationMs: turnTiming.durationMs,
+      ...turnTiming,
       requests,
       ...(parentTurnId ? { parentTurnId } : {}),
       ...(options.harnessVersion ? { harnessVersion: options.harnessVersion } : {}),
       ...(options.projectKey ? { projectKey: options.projectKey } : {}),
-      ...(turnTiming.startedAt ? { startedAt: turnTiming.startedAt } : {}),
       ...(Object.keys(tags).length > 0 ? { tags } : {}),
     }
 
@@ -172,6 +197,7 @@ export function extractTurnsFromSteps(
     turns,
     highestStepIndex,
     highestReportedStepIndex,
+    ...(pending ? { pending } : {}),
   }
 }
 
@@ -224,12 +250,10 @@ function hasTokenAccounting(
   )
 }
 
-/** Maximum step/hook fallback gap (30 min) accepted when SQLite `completed_at` is unavailable. */
-const MAX_FALLBACK_DURATION_MS = 30 * 60 * 1000
-
 function buildRequestsForSegment(
   segment: RawTurnSegment,
   options: ExtractTurnsOptions,
+  activity: TurnActivity,
   latestEndedAtIso?: string
 ): TelemetryRequestInput[] {
   // Index steps strictly within the current turn segment so we NEVER cross turn boundaries
@@ -241,7 +265,6 @@ function buildRequestsForSegment(
 
   const requestType = options.parentConversationId ? 'subagent' : 'main'
   const requests: TelemetryRequestInput[] = []
-  const lastPlannerStepIndex = segment.plannerSteps[segment.plannerSteps.length - 1]?.step_index
 
   for (const [sequence, step] of segment.plannerSteps.entries()) {
     const rawEnrichment = options.sqliteEnrichments?.get(step.step_index)
@@ -257,37 +280,37 @@ function buildRequestsForSegment(
     const cacheWriteTokens = step.cache_write_tokens ?? enrichment?.cacheWriteTokens
     const reasoningTokens = step.reasoning_tokens ?? enrichment?.reasoningTokens
 
-    const startedAt =
-      enrichment?.startedAtIso ?? toValidIsoTimestamp(step.created_at) ?? undefined
+    const startedAt = enrichment?.startedAtIso ?? toValidIsoTimestamp(step.created_at) ?? undefined
 
-    let durationMs = enrichment?.durationMs
-    if (durationMs === undefined && startedAt) {
-      const startMs = Date.parse(startedAt)
-      const pos = segmentStepPosition.get(step.step_index)
-      const nextStepInTurn = pos !== undefined ? segment.steps[pos + 1] : undefined
-      if (nextStepInTurn) {
-        const nextCreated = nextStepInTurn.created_at
-          ? Date.parse(nextStepInTurn.created_at)
-          : Number.NaN
-        if (
-          !Number.isNaN(startMs) &&
-          !Number.isNaN(nextCreated) &&
-          nextCreated >= startMs &&
-          nextCreated - startMs <= MAX_FALLBACK_DURATION_MS
-        ) {
-          durationMs = nextCreated - startMs
-        }
-      } else if (step.step_index === lastPlannerStepIndex && latestEndedAtIso) {
-        const hookEndMs = Date.parse(latestEndedAtIso)
-        if (
-          !Number.isNaN(startMs) &&
-          !Number.isNaN(hookEndMs) &&
-          hookEndMs >= startMs &&
-          hookEndMs - startMs <= MAX_FALLBACK_DURATION_MS
-        ) {
-          durationMs = hookEndMs - startMs
-        }
-      }
+    const pos = segmentStepPosition.get(step.step_index)!
+    const next = segment.steps[pos + 1]
+    const nextRaw = next && options.sqliteEnrichments?.get(next.step_index)
+    const nextMeta = next && isEnrichmentConsistentWithStep(next, nextRaw) ? nextRaw : undefined
+    const nextTime = nextMeta?.startedAtIso ?? next?.created_at
+    const measured = enrichment?.durationMs ?? elapsedMs(startedAt, enrichment?.completedAtIso)
+    const startMs = Date.parse(startedAt ?? '')
+    // SQLite planner completion can enclose the dispatched GENERIC steps. Attribute
+    // that tail to the separate tool branches, never to inference.
+    const question = step.tool_calls?.some((call) => call.name === 'ask_question')
+    const dispatch =
+      next?.type === 'GENERIC' && step.tool_calls?.length && (question || nextMeta?.startedAtIso)
+        ? elapsedMs(startedAt, nextTime)
+        : undefined
+    let durationMs = 0
+    if (!question || dispatch !== undefined) {
+      durationMs = measured
+        ? Math.min(measured, dispatch ?? measured)
+        : estimateGapMs(startedAt, next ? nextTime : latestEndedAtIso)
+    }
+    const branch = String(step.step_index)
+    if (durationMs) activity.work(startMs, startMs + durationMs, branch, !measured)
+    else activity.markIncomplete()
+
+    // A first token proves activity even if the planner envelope includes an unresolved
+    // question. It never supplies the missing completion time of a request.
+    const ttftMs = enrichment?.ttftMs
+    if (isTelemetryTiming(ttftMs) && ttftMs <= (dispatch ?? Infinity)) {
+      activity.work(startMs, startMs + ttftMs, branch)
     }
 
     const status = mapStepStatus(step.status)
@@ -310,7 +333,7 @@ function buildRequestsForSegment(
       status,
       stopReason,
       streaming: true,
-      durationMs: Math.max(0, Math.round(durationMs ?? 0)),
+      durationMs,
       usage: {
         inputTokens,
         outputTokens,
@@ -336,88 +359,53 @@ function buildRequestsForSegment(
 
 function computeTurnTiming(
   segment: RawTurnSegment,
-  requests: readonly TelemetryRequestInput[],
+  activity: TurnActivity,
   sqliteEnrichments?: ReadonlyMap<number, AntigravityStepSqliteEnrichment>,
   latestEndedAtIso?: string
-): { startedAt?: string; endedAt: string; durationMs: number } {
-  let minStartMs = Number.POSITIVE_INFINITY
-  let maxEndMs = Number.NEGATIVE_INFINITY
-
+) {
+  let startedAt: string | undefined
+  let endedAt: string | undefined
+  let calls: NonNullable<AntigravityTranscriptStep['tool_calls']> = []
+  let toolIndex = 0
+  let lastCompleted = false
+  let question: string | undefined
   for (const step of segment.steps) {
-    const rawEnrichment = sqliteEnrichments?.get(step.step_index)
-    const enrichment = isEnrichmentConsistentWithStep(step, rawEnrichment)
-      ? rawEnrichment
-      : undefined
-    const startIso = enrichment?.startedAtIso ?? toValidIsoTimestamp(step.created_at)
-    const endIso = enrichment?.completedAtIso ?? startIso
-
-    if (startIso) {
-      const ms = Date.parse(startIso)
-      if (!Number.isNaN(ms) && ms < minStartMs) minStartMs = ms
-    }
-    if (endIso) {
-      const ms = Date.parse(endIso)
-      if (!Number.isNaN(ms) && ms > maxEndMs) maxEndMs = ms
-    }
-  }
-
-  for (const req of requests) {
-    if (!req.startedAt) continue
-    const startMs = Date.parse(req.startedAt)
-    if (Number.isNaN(startMs)) continue
-    if (startMs < minStartMs) minStartMs = startMs
-    const endMs = startMs + req.durationMs
-    if (endMs > maxEndMs) maxEndMs = endMs
-  }
-
-  const lastStep = segment.steps[segment.steps.length - 1]
-  const lastStepRawEnrichment = lastStep ? sqliteEnrichments?.get(lastStep.step_index) : undefined
-  const lastStepEnrichment =
-    lastStep && isEnrichmentConsistentWithStep(lastStep, lastStepRawEnrichment)
-      ? lastStepRawEnrichment
-      : undefined
-
-  let hasReliableEnd = Boolean(lastStepEnrichment?.completedAtIso)
-
-  // Real-time Stop hook fallback: when SQLite did not provide `completedAtIso` for the final
-  // step, accept `latestEndedAtIso` (`ctx.now`) only if it is within a sane window of the last
-  // observed step timestamp so stale/replayed hooks cannot stretch historical turns.
-  if (!hasReliableEnd && latestEndedAtIso && Number.isFinite(maxEndMs)) {
-    const hookEndMs = Date.parse(latestEndedAtIso)
-    if (
-      !Number.isNaN(hookEndMs) &&
-      hookEndMs >= maxEndMs &&
-      hookEndMs - maxEndMs <= MAX_FALLBACK_DURATION_MS
-    ) {
-      maxEndMs = hookEndMs
-      hasReliableEnd = true
+    const raw = sqliteEnrichments?.get(step.step_index)
+    const meta = isEnrichmentConsistentWithStep(step, raw) ? raw : undefined
+    const start = meta?.startedAtIso ?? toValidIsoTimestamp(step.created_at)
+    startedAt ??= start
+    const firstToken =
+      start && isTelemetryTiming(meta?.ttftMs)
+        ? new Date(Date.parse(start) + meta.ttftMs).toISOString()
+        : undefined
+    const end = meta?.completedAtIso ?? firstToken ?? start
+    if (end && (!endedAt || Date.parse(end) > Date.parse(endedAt))) endedAt = end
+    lastCompleted = Boolean(meta?.completedAtIso)
+    if (step.type === 'PLANNER_RESPONSE') {
+      if (question) activity.resume(start, question)
+      question = undefined
+      calls = step.tool_calls ?? []
+      toolIndex = 0
+    } else if (step.type === 'GENERIC') {
+      const branch = String(step.step_index)
+      const call = calls[toolIndex++]
+      if (call?.name === 'ask_question') {
+        question = branch
+        activity.pause(start, branch)
+      } else if (call && meta?.completedAtIso && step.status !== 'RUNNING') {
+        activity.work(start, meta.completedAtIso, branch)
+      } else {
+        activity.markIncomplete()
+      }
     }
   }
-
-  const nowIso = new Date().toISOString()
-  const startedAt = Number.isFinite(minStartMs) ? new Date(minStartMs).toISOString() : undefined
-  const endedAt = Number.isFinite(maxEndMs)
-    ? new Date(maxEndMs).toISOString()
-    : startedAt ?? nowIso
-
-  // For historical backfill turns without a reliable completion timestamp (no SQLite `completed_at`
-  // and no real-time Stop hook timestamp), record durationMs = 0 so unreliable durations are
-  // excluded from Agent runtime totals and averages while preserving exact token/cost accounting.
-  let durationMs = 0
-  if (hasReliableEnd && startedAt) {
-    const delta = Date.parse(endedAt) - Date.parse(startedAt)
-    if (Number.isFinite(delta) && delta > 0) {
-      durationMs = Math.round(delta)
-    }
+  if (!lastCompleted && latestEndedAtIso && estimateGapMs(endedAt, latestEndedAtIso)) {
+    endedAt = latestEndedAtIso
   }
-  if (hasReliableEnd && durationMs === 0) {
-    durationMs = requests.reduce((sum, req) => sum + req.durationMs, 0)
-  }
-
   return {
     ...(startedAt ? { startedAt } : {}),
-    endedAt,
-    durationMs,
+    endedAt: endedAt ?? startedAt ?? new Date().toISOString(),
+    ...activity.duration(startedAt, endedAt),
   }
 }
 

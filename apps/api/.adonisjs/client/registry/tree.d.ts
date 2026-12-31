@@ -98,6 +98,14 @@ export interface ApiDefinition {
     personal: typeof routes['analytics.personal']
     organization: typeof routes['analytics.organization']
   }
+  telemetry: {
+    labels: typeof routes['telemetry.labels']
+  }
+  projects: {
+    index: typeof routes['projects.index']
+    show: typeof routes['projects.show']
+    update: typeof routes['projects.update']
+  }
   ingest: {
     realtime: {
       store: typeof routes['ingest.realtime.store']

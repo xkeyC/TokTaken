@@ -1,3 +1,4 @@
+import { wire } from '#tests/helpers/wire'
 import { randomUUID } from 'node:crypto'
 import db from '@adonisjs/lucid/services/db'
 import { test } from '@japa/runner'
@@ -91,16 +92,17 @@ test.group('Public Profile Visibility & Showcase API (PostgreSQL functional)', (
       .post('/api/v1/ingest/turns')
       .header('Authorization', `Bearer ${createdDevice.deviceKey}`)
       .json({
-        turnId,
+        identityVersion: 2 as const,
+        turnId: wire(turnId),
         harness: 'claude-code',
-        sessionId: 'secret-session-1',
-        projectKey: 'secret-internal-project',
+        sessionId: wire('secret-session-1'),
+        projectId: wire('secret-internal-project'),
         startedAt: new Date(now.getTime() - 12_000).toISOString(),
         endedAt: now.toISOString(),
         durationMs: 12_000,
         requests: [
           {
-            requestId: `req-${turnId}`,
+            requestId: wire(`req-${turnId}`),
             model: 'claude-sonnet-4-5',
             provider: 'anthropic',
             type: 'main' as const,
@@ -117,6 +119,20 @@ test.group('Public Profile Visibility & Showcase API (PostgreSQL functional)', (
         ],
       })
     ingestRes.assertStatus(201)
+    const projectId = wire('secret-internal-project')
+    const label = await client
+      .post('/api/v1/telemetry/project-labels')
+      .header('X-TokTaken-Device-Key', createdDevice.deviceKey)
+      .json({
+        identityVersion: 2,
+        labels: [{ projectId, maskedLabel: 'secret-hint', labelRevision: 1 }],
+      })
+    label.assertStatus(200)
+    const patch = await client
+      .patch('/api/v1/me/projects/' + projectId)
+      .loginAs(owner)
+      .json({ alias: 'secret-alias', aliasVersion: 0 })
+    patch.assertStatus(200)
 
     // 3b. Authenticated private user (isPublic: false) can still fetch own share-preview
     // while public profile route continues to return 404
@@ -136,7 +152,7 @@ test.group('Public Profile Visibility & Showcase API (PostgreSQL functional)', (
     assert.notInclude(privatePreviewSerialized, owner.phoneNumber!)
     assert.notInclude(privatePreviewSerialized, legacySlug)
     assert.notInclude(privatePreviewSerialized, 'Secret Laptop Name')
-    assert.notInclude(privatePreviewSerialized, 'secret-internal-project')
+    assert.notInclude(privatePreviewSerialized, wire('secret-internal-project'))
     assert.notInclude(privatePreviewSerialized, 'estimatedCostUsd')
 
     const stillPrivatePublicRes = await client.get(`/api/v1/public/profiles/${publicId}`)
@@ -184,7 +200,11 @@ test.group('Public Profile Visibility & Showcase API (PostgreSQL functional)', (
     assert.notInclude(serialized, owner.phoneNumber!)
     assert.notInclude(serialized, legacySlug)
     assert.notInclude(serialized, 'Secret Laptop Name')
-    assert.notInclude(serialized, 'secret-internal-project')
+    assert.notInclude(serialized, wire('secret-internal-project'))
+    assert.notInclude(serialized, 'projectId')
+    assert.notInclude(serialized, 'projectNames')
+    assert.notInclude(serialized, 'secret-hint')
+    assert.notInclude(serialized, 'secret-alias')
     assert.notInclude(serialized, 'estimatedCostUsd')
 
     // 5b. Unauthenticated public leaderboard includes the opted-in public user with encrypted short ID

@@ -1,6 +1,7 @@
 import { inject } from '@adonisjs/core'
 import type { HttpContext } from '@adonisjs/core/http'
 import type { OAuthCallbackResponse } from '@toktaken/shared'
+import { revokeRememberCookie } from '#auth/session/browser_session'
 import type { OAuthTransactionState } from '#dtos/oauth_dto'
 import DomainException from '#exceptions/domain_exception'
 import AuthSessionService from '#services/auth_session_service'
@@ -57,9 +58,8 @@ export default class OAuthController {
       },
     })
 
-    const currentUserId = (await auth.use('web').check())
-      ? (auth.use('web').user?.id ?? null)
-      : null
+    const guard = auth.use('web')
+    const currentUserId = (await guard.check()) ? (guard.user?.id ?? null) : null
 
     const { user, nextPath } = await this.oauthService.completeCallback(
       payload.provider,
@@ -73,7 +73,8 @@ export default class OAuthController {
       currentUserId
     )
 
-    await auth.use('web').login(user)
+    await revokeRememberCookie(request.encryptedCookie(guard.rememberMeKeyName))
+    await guard.login(user, true)
 
     const scopeHeader = requestedScope ?? request.header('x-toktaken-scope') ?? null
     const profile = await this.authSessionService.buildUserProfile(user, scopeHeader)

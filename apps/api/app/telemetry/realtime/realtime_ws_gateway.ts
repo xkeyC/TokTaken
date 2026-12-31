@@ -4,46 +4,57 @@ import type { Duplex } from 'node:stream'
 import { configProvider } from '@adonisjs/core'
 import { HttpContext } from '@adonisjs/core/http'
 import { Logger } from '@adonisjs/core/logger'
+import appEmitter from '@adonisjs/core/services/emitter'
 import type { ApplicationService } from '@adonisjs/core/types'
 import { Session } from '@adonisjs/session'
 import type { ResolvedSessionConfig } from '@adonisjs/session/types'
 import {
   REALTIME_WS_DASHBOARD_PATH,
   REALTIME_WS_INGEST_PATH,
+  REALTIME_WS_MAX_PAYLOAD_BYTES,
   TOKTAKEN_CLIENT_VERSION_HEADER,
   type TelemetryIngestWsServerMessage,
   type TelemetryRealtimeWsServerMessage,
 } from '@toktaken/shared'
 import { errors as vineErrors } from '@vinejs/vine'
 import { WebSocket, WebSocketServer, type RawData } from 'ws'
+import { readBrowserUserId } from '#auth/session/browser_session'
 import type { AuthenticatedDeviceContext } from '#dtos/device_dto'
 import { InvalidDeviceKeyException } from '#exceptions/device_exception'
 import DomainException from '#exceptions/domain_exception'
-import { OrganizationNotFoundException } from '#exceptions/organization_exception'
-import { TelemetryPayloadValidationException } from '#exceptions/telemetry_exception'
+import {
+  validationMessage,
+  ClientUpgradeRequiredException,
+  TelemetryPayloadValidationException,
+  TelemetryRateLimitException,
+} from '#exceptions/telemetry_exception'
 import type OrganizationRepository from '#repositories/organization_repository'
+import UserRepository from '#repositories/user_repository'
+import { admission, IDENTITY_HEADER } from '#services/telemetry_admission'
 import type DeviceAuthService from '#services/device_auth_service'
 import type TelemetryAnalyticsService from '#services/telemetry_analytics_service'
 import type TelemetryIngestService from '#services/telemetry_ingest_service'
 import type { TelemetryStoreContract } from '#telemetry/contracts/telemetry_store_contract'
+import DashboardSubscriptions, {
+  type DashboardSession,
+} from '#telemetry/realtime/dashboard_subscriptions'
 import type { RealtimeTelemetryStoreContract } from '#telemetry/realtime/realtime_store_contract'
+import type { RealtimeBucketChange } from '#telemetry/realtime/realtime_store_contract'
 import { ingestRealtimeValidator, ingestTurnBatchValidator } from '#validators/telemetry'
 
-const WS_MAX_PAYLOAD_BYTES = 2 * 1024 * 1024
 const DIRTY_PUSH_DEBOUNCE_MS = 200
 const DEVICE_REVOKED_WS_CLOSE_CODE = 4001
+const SLOW_DASHBOARD_CLOSE_CODE = 1013
 
 type UpgradeableHttpServer = HttpServer | HttpsServer
 
-interface DashboardClientSession {
+interface DashboardClientSession extends DashboardSession {
   ws: WebSocket
-  userId: number
-  subscribedPersonal: boolean
-  subscribedOrganizationIds: Set<number>
 }
 
 export interface RealtimeWsGatewayOptions {
   pushDebounceMs?: number
+  maxDashboardBufferedBytes?: number
 }
 
 /**
@@ -51,7 +62,7 @@ export interface RealtimeWsGatewayOptions {
  * - `/api/v1/ws/ingest`: Device-key authenticated persistent ingest multiplex
  *   (`realtime` pulses + `turns` durable batches + `ping`/`pong`).
  * - `/api/v1/ws/realtime`: Browser session-cookie authenticated live dashboard push
- *   (`subscribe`/`unsubscribe` for `personal` and `organization` scopes + 200ms coalesced snapshots).
+ *   (`subscribe`/`unsubscribe` for `personal` and `organization` scopes + 200ms coalesced changes).
  */
 export default class RealtimeWsGateway {
   readonly #ingestWss: WebSocketServer
@@ -59,46 +70,78 @@ export default class RealtimeWsGateway {
   readonly #attachedServers = new WeakMap<UpgradeableHttpServer, () => void>()
   readonly #detachCallbacks = new Set<() => void>()
   readonly #ingestSocketsByDeviceId = new Map<string, Set<WebSocket>>()
-  readonly #dashboardSessions = new Set<DashboardClientSession>()
+  readonly #dashboard: DashboardSubscriptions
   readonly #pendingDirtyUserIds = new Set<number>()
+  readonly #pendingBucketChanges = new Map<string, RealtimeBucketChange>()
   readonly #pushDebounceMs: number
+  readonly #maxDashboardBufferedBytes: number
 
   #dirtyFlushTimer: ReturnType<typeof setTimeout> | null = null
   #flushInFlight = false
   #sessionConfigPromise: Promise<ResolvedSessionConfig | null> | null = null
   readonly #unsubscribeDeviceInvalidation: () => void
   readonly #unsubscribeDirtyUsers: () => void
+  readonly #unsubscribeProjects: () => void
+  readonly #unsubscribeMembership: () => void
 
   constructor(
     private readonly app: ApplicationService,
     private readonly deviceAuthService: DeviceAuthService,
     private readonly telemetryIngestService: TelemetryIngestService,
-    private readonly analyticsService: TelemetryAnalyticsService,
-    private readonly organizationRepository: OrganizationRepository,
-    private readonly realtimeStore: RealtimeTelemetryStoreContract,
-    private readonly telemetryStore: TelemetryStoreContract,
+    analyticsService: TelemetryAnalyticsService,
+    organizationRepository: OrganizationRepository,
+    realtimeStore: RealtimeTelemetryStoreContract,
+    telemetryStore: TelemetryStoreContract,
     options: RealtimeWsGatewayOptions = {}
   ) {
+    this.#dashboard = new DashboardSubscriptions(
+      analyticsService,
+      organizationRepository,
+      realtimeStore,
+      telemetryStore
+    )
     this.#pushDebounceMs = options.pushDebounceMs ?? DIRTY_PUSH_DEBOUNCE_MS
+    this.#maxDashboardBufferedBytes = Math.max(
+      1,
+      Math.trunc(options.maxDashboardBufferedBytes ?? 1_048_576)
+    )
     this.#ingestWss = new WebSocketServer({
       noServer: true,
-      maxPayload: WS_MAX_PAYLOAD_BYTES,
+      maxPayload: REALTIME_WS_MAX_PAYLOAD_BYTES,
     })
     this.#dashboardWss = new WebSocketServer({
+      // Compress large initial views, leaving the frequent small deltas uncompressed.
+      perMessageDeflate: {
+        serverNoContextTakeover: true,
+        clientNoContextTakeover: true,
+        threshold: 1024,
+        zlibDeflateOptions: { level: 3 },
+      },
       noServer: true,
-      maxPayload: WS_MAX_PAYLOAD_BYTES,
+      maxPayload: REALTIME_WS_MAX_PAYLOAD_BYTES,
     })
 
     this.#unsubscribeDeviceInvalidation = this.deviceAuthService.onDeviceInvalidated(
       (deviceId, { disconnectSockets }) => {
         if (disconnectSockets) {
           this.#disconnectDeviceIngestSockets(deviceId)
+        } else {
+          this.#dashboard.deviceRenamed(deviceId)
         }
       }
     )
 
-    this.#unsubscribeDirtyUsers = this.realtimeStore.onUsersDirty((dirtyUserIds) => {
-      this.#scheduleDirtyPush(dirtyUserIds)
+    this.#unsubscribeProjects = appEmitter.on('project:changed', (owner) =>
+      this.#dashboard.projectChanged(owner)
+    )
+    this.#unsubscribeMembership = appEmitter.on(
+      'organization:memberRemoved',
+      ({ organizationId, userId }) => {
+        this.#dashboard.memberRemoved(organizationId, userId)
+      }
+    )
+    this.#unsubscribeDirtyUsers = realtimeStore.onUsersDirty((dirtyUserIds, changes) => {
+      this.#scheduleDirtyPush(dirtyUserIds, changes)
     })
   }
 
@@ -160,9 +203,12 @@ export default class RealtimeWsGateway {
       this.#dirtyFlushTimer = null
     }
     this.#pendingDirtyUserIds.clear()
+    this.#pendingBucketChanges.clear()
 
     this.#unsubscribeDeviceInvalidation()
     this.#unsubscribeDirtyUsers()
+    this.#unsubscribeProjects()
+    this.#unsubscribeMembership()
 
     for (const detach of [...this.#detachCallbacks]) {
       detach()
@@ -185,7 +231,7 @@ export default class RealtimeWsGateway {
     }
 
     this.#ingestSocketsByDeviceId.clear()
-    this.#dashboardSessions.clear()
+    this.#dashboard.close()
 
     await Promise.all([
       new Promise<void>((resolve) => this.#ingestWss.close(() => resolve())),
@@ -195,16 +241,18 @@ export default class RealtimeWsGateway {
 
   async #handleIngestUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer): Promise<void> {
     let deviceContext: AuthenticatedDeviceContext
+    let clientVersion: string | null
     try {
       const authHeader = firstHeaderValue(req.headers['authorization'])
       const keyHeader = firstHeaderValue(req.headers['x-toktaken-device-key'])
       const rawKey = this.deviceAuthService.extractKeyFromHeaders(authHeader, keyHeader)
-      const clientVersion = this.deviceAuthService.extractClientVersionFromHeaders(
+      clientVersion = this.deviceAuthService.extractClientVersionFromHeaders(
         firstHeaderValue(req.headers[TOKTAKEN_CLIENT_VERSION_HEADER]),
         firstHeaderValue(req.headers['user-agent'])
       )
       deviceContext = await this.deviceAuthService.authenticate(rawKey, extractClientIp(req), {
         clientVersion,
+        deferHeartbeat: true,
       })
     } catch {
       rejectUpgrade(socket, 401, 'Unauthorized')
@@ -217,11 +265,32 @@ export default class RealtimeWsGateway {
 
     this.#ingestWss.handleUpgrade(req, socket, head, (ws) => {
       this.#ingestWss.emit('connection', ws, req)
-      this.#onIngestConnection(ws, deviceContext)
+      try {
+        admission.preflight(
+          deviceContext.deviceId,
+          firstHeaderValue(req.headers[IDENTITY_HEADER]),
+          clientVersion
+        )
+      } catch {
+        ws.on('error', () => {})
+        ws.close(1008, 'E_CLIENT_UPGRADE_REQUIRED')
+        return
+      }
+      this.#onIngestConnection(ws, deviceContext, () =>
+        this.deviceAuthService.heartbeat(
+          deviceContext.deviceId,
+          extractClientIp(req),
+          clientVersion
+        )
+      )
     })
   }
 
-  #onIngestConnection(ws: WebSocket, deviceContext: AuthenticatedDeviceContext): void {
+  #onIngestConnection(
+    ws: WebSocket,
+    deviceContext: AuthenticatedDeviceContext,
+    heartbeat: () => void
+  ): void {
     let deviceSockets = this.#ingestSocketsByDeviceId.get(deviceContext.deviceId)
     if (!deviceSockets) {
       deviceSockets = new Set<WebSocket>()
@@ -244,7 +313,8 @@ export default class RealtimeWsGateway {
     })
 
     ws.on('message', (rawData, isBinary) => {
-      void this.#handleIngestMessage(ws, deviceContext, rawData, isBinary)
+      if (ws.readyState === WebSocket.OPEN)
+        void this.#handleIngestMessage(ws, deviceContext, rawData, isBinary, heartbeat)
     })
   }
 
@@ -252,21 +322,37 @@ export default class RealtimeWsGateway {
     ws: WebSocket,
     deviceContext: AuthenticatedDeviceContext,
     rawData: RawData,
-    isBinary: boolean
+    isBinary: boolean,
+    heartbeat: () => void
   ): Promise<void> {
     if (isBinary) {
       sendJson(ws, {
         type: 'error',
+        retryable: false,
         code: 'E_INVALID_JSON',
         message: 'Binary WebSocket frames are not supported.',
       } satisfies TelemetryIngestWsServerMessage)
       return
     }
 
-    const parsed = parseJsonObject(rawData)
+    const raw = frameText(rawData)
+    try {
+      admission.checkLargeFrame(deviceContext.deviceId, raw)
+    } catch {
+      sendJson(ws, {
+        type: 'error',
+        code: 'E_CLIENT_UPGRADE_REQUIRED',
+        message: 'A v2-compatible client is required.',
+        retryable: false,
+      })
+      ws.close(1008, 'E_CLIENT_UPGRADE_REQUIRED')
+      return
+    }
+    const parsed = parseJsonObject(raw)
     if (!parsed) {
       sendJson(ws, {
         type: 'error',
+        retryable: false,
         code: 'E_INVALID_JSON',
         message: 'WebSocket message must be a valid JSON object.',
       } satisfies TelemetryIngestWsServerMessage)
@@ -275,6 +361,18 @@ export default class RealtimeWsGateway {
 
     const msgType = parsed.type
     if (msgType === 'ping') {
+      if (
+        Object.keys(parsed).some((key) => key !== 'type' && key !== 'ts') ||
+        (parsed.ts !== undefined && (typeof parsed.ts !== 'number' || !Number.isFinite(parsed.ts)))
+      ) {
+        sendJson(ws, {
+          type: 'error',
+          code: 'E_VALIDATION_ERROR',
+          message: 'Invalid ping frame.',
+          retryable: false,
+        })
+        return
+      }
       const ts = typeof parsed.ts === 'number' && Number.isFinite(parsed.ts) ? parsed.ts : undefined
       sendJson(ws, {
         type: 'pong',
@@ -288,12 +386,20 @@ export default class RealtimeWsGateway {
         typeof parsed.seq === 'number' && Number.isFinite(parsed.seq) ? parsed.seq : undefined
 
       try {
+        admission.verify(deviceContext.deviceId, parsed.payload)
+        admission.consume(deviceContext.deviceId, 'realtime')
+        if (
+          Object.keys(parsed).some((k) => !['type', 'payload', 'seq'].includes(k)) ||
+          (parsed.seq !== undefined && seq === undefined)
+        )
+          throw new TelemetryPayloadValidationException('Invalid realtime frame.')
         const validated = await ingestRealtimeValidator.validate(parsed.payload)
         const acceptedRequests = this.telemetryIngestService.ingestRealtime(
           validated,
           deviceContext
         )
 
+        heartbeat()
         if (seq !== undefined) {
           sendJson(ws, {
             type: 'realtime_ack',
@@ -302,21 +408,46 @@ export default class RealtimeWsGateway {
           } satisfies TelemetryIngestWsServerMessage)
         }
       } catch (error) {
+        if (error instanceof ClientUpgradeRequiredException) {
+          sendJson(ws, {
+            type: 'error',
+            seq,
+            code: 'E_CLIENT_UPGRADE_REQUIRED',
+            message: error.message,
+            retryable: false,
+          })
+          ws.close(1008, 'E_CLIENT_UPGRADE_REQUIRED')
+          return
+        }
         if (
           error instanceof vineErrors.E_VALIDATION_ERROR ||
           error instanceof TelemetryPayloadValidationException
         ) {
           sendJson(ws, {
             type: 'error',
+            retryable: false,
             ...(seq !== undefined ? { seq } : {}),
             code: 'E_VALIDATION_ERROR',
-            message: extractValidationMessage(error),
+            message: validationMessage(error),
+          } satisfies TelemetryIngestWsServerMessage)
+          return
+        }
+
+        if (error instanceof TelemetryRateLimitException) {
+          sendJson(ws, {
+            type: 'error',
+            ...(seq !== undefined ? { seq } : {}),
+            code: error.code ?? 'E_TELEMETRY_RATE_LIMITED',
+            message: error.message,
+            retryable: true,
+            retryAfterMs: error.retryAfterMs,
           } satisfies TelemetryIngestWsServerMessage)
           return
         }
 
         sendJson(ws, {
           type: 'error',
+          retryable: true,
           ...(seq !== undefined ? { seq } : {}),
           code: 'E_INTERNAL_ERROR',
           message: 'Failed to ingest realtime telemetry.',
@@ -326,9 +457,27 @@ export default class RealtimeWsGateway {
     }
 
     if (msgType === 'turns') {
+      try {
+        admission.verify(deviceContext.deviceId, parsed, true)
+      } catch {
+        const error = new ClientUpgradeRequiredException()
+        if (typeof parsed.seq === 'number' && Number.isFinite(parsed.seq)) {
+          sendJson(ws, classifyTurnsIngestError(parsed.seq, error))
+        } else {
+          sendJson(ws, {
+            type: 'error',
+            code: 'E_CLIENT_UPGRADE_REQUIRED',
+            message: error.message,
+            retryable: false,
+          })
+        }
+        ws.close(1008, 'E_CLIENT_UPGRADE_REQUIRED')
+        return
+      }
       if (typeof parsed.seq !== 'number' || !Number.isFinite(parsed.seq)) {
         sendJson(ws, {
           type: 'error',
+          retryable: false,
           code: 'E_VALIDATION_ERROR',
           message: 'Numeric "seq" is required for turns messages.',
         } satisfies TelemetryIngestWsServerMessage)
@@ -337,8 +486,12 @@ export default class RealtimeWsGateway {
 
       const seq = parsed.seq
       try {
+        admission.consume(deviceContext.deviceId, 'history')
+        if (Object.keys(parsed).some((k) => !['type', 'turns', 'seq'].includes(k)))
+          throw new TelemetryPayloadValidationException('Invalid turns frame.')
         const validated = await ingestTurnBatchValidator.validate({ turns: parsed.turns })
         const result = await this.telemetryIngestService.ingestTurnBatch(validated, deviceContext)
+        heartbeat()
         sendJson(ws, {
           type: 'turns_ack',
           seq,
@@ -352,6 +505,7 @@ export default class RealtimeWsGateway {
 
     sendJson(ws, {
       type: 'error',
+      retryable: false,
       code: 'E_UNSUPPORTED_MESSAGE_TYPE',
       message: 'Unsupported WebSocket message type.',
     } satisfies TelemetryIngestWsServerMessage)
@@ -398,11 +552,12 @@ export default class RealtimeWsGateway {
   }
 
   async #authenticateWebSessionUserId(req: IncomingMessage): Promise<number> {
-    const [server, emitter, authManager, sessionConfig] = await Promise.all([
+    const [server, emitter, authManager, sessionConfig, users] = await Promise.all([
       this.app.container.make('server'),
       this.app.container.make('emitter'),
       this.app.container.make('auth.manager'),
       this.#getResolvedSessionConfig(),
+      this.app.container.make(UserRepository),
     ])
 
     const dummyRes = new ServerResponse(req)
@@ -423,8 +578,7 @@ export default class RealtimeWsGateway {
     }
 
     ctx.auth = authManager.createAuthenticator(ctx)
-    const user = await ctx.auth.use('web').authenticate()
-    return user.id
+    return readBrowserUserId(ctx, users)
   }
 
   async #getResolvedSessionConfig(): Promise<ResolvedSessionConfig | null> {
@@ -446,19 +600,16 @@ export default class RealtimeWsGateway {
     const session: DashboardClientSession = {
       ws,
       userId,
-      subscribedPersonal: false,
-      subscribedOrganizationIds: new Set<number>(),
+      subscriptions: new Map(),
+      send: (message) => sendJson(ws, message, this.#maxDashboardBufferedBytes),
     }
-    this.#dashboardSessions.add(session)
 
     ws.on('error', () => {
       // Handled via close cleanup.
     })
 
     ws.on('close', () => {
-      session.subscribedPersonal = false
-      session.subscribedOrganizationIds.clear()
-      this.#dashboardSessions.delete(session)
+      this.#dashboard.unsubscribe(session)
     })
 
     ws.on('message', (rawData, isBinary) => {
@@ -467,11 +618,11 @@ export default class RealtimeWsGateway {
 
     const initialScope = parsedUrl.searchParams.get('scope')
     if (initialScope === 'personal') {
-      void this.#subscribePersonal(session)
+      this.#dashboard.subscribe(session, { scope: 'personal' })
     } else if (initialScope === 'organization') {
       const rawOrgId = parsedUrl.searchParams.get('organizationId')
       const orgId = rawOrgId !== null && rawOrgId.trim().length > 0 ? Number(rawOrgId) : Number.NaN
-      void this.#subscribeOrganization(session, orgId)
+      this.#subscribeOrganization(session, orgId)
     } else if (initialScope !== null && initialScope.trim().length > 0) {
       sendJson(ws, {
         type: 'error',
@@ -495,7 +646,7 @@ export default class RealtimeWsGateway {
       return
     }
 
-    const parsed = parseJsonObject(rawData)
+    const parsed = parseJsonObject(frameText(rawData))
     if (!parsed) {
       sendJson(session.ws, {
         type: 'error',
@@ -516,13 +667,30 @@ export default class RealtimeWsGateway {
     }
 
     if (msgType === 'subscribe') {
+      let epoch: number | undefined
+      if (parsed.mode === 'delta') {
+        epoch =
+          typeof parsed.epoch === 'number' && Number.isSafeInteger(parsed.epoch) && parsed.epoch > 0
+            ? parsed.epoch
+            : 0
+      }
       if (parsed.scope === 'personal') {
-        await this.#subscribePersonal(session)
+        this.#dashboard.subscribe(
+          session,
+          { scope: 'personal' },
+          epoch,
+          parsed.bucketMode === 'minuteBuckets' ? 'minuteBuckets' : 'legacy'
+        )
         return
       }
       if (parsed.scope === 'organization') {
         const orgId = typeof parsed.organizationId === 'number' ? parsed.organizationId : Number.NaN
-        await this.#subscribeOrganization(session, orgId)
+        this.#subscribeOrganization(
+          session,
+          orgId,
+          epoch,
+          parsed.bucketMode === 'minuteBuckets' ? 'minuteBuckets' : 'legacy'
+        )
         return
       }
 
@@ -536,7 +704,7 @@ export default class RealtimeWsGateway {
 
     if (msgType === 'unsubscribe') {
       if (parsed.scope === 'personal') {
-        session.subscribedPersonal = false
+        this.#dashboard.unsubscribe(session, 'personal')
         return
       }
       if (parsed.scope === 'organization') {
@@ -545,9 +713,9 @@ export default class RealtimeWsGateway {
           Number.isInteger(parsed.organizationId) &&
           parsed.organizationId > 0
         ) {
-          session.subscribedOrganizationIds.delete(parsed.organizationId)
+          this.#dashboard.unsubscribe(session, 'organization', parsed.organizationId)
         } else {
-          session.subscribedOrganizationIds.clear()
+          this.#dashboard.unsubscribe(session, 'organization')
         }
         return
       }
@@ -567,34 +735,13 @@ export default class RealtimeWsGateway {
     } satisfies TelemetryRealtimeWsServerMessage)
   }
 
-  async #subscribePersonal(session: DashboardClientSession): Promise<void> {
-    session.subscribedPersonal = true
-    try {
-      const data = await this.analyticsService.getPersonalRealtime(session.userId)
-      if (session.subscribedPersonal && session.ws.readyState === WebSocket.OPEN) {
-        sendJson(session.ws, {
-          type: 'snapshot',
-          scope: 'personal',
-          data,
-        } satisfies TelemetryRealtimeWsServerMessage)
-      }
-    } catch {
-      if (session.ws.readyState === WebSocket.OPEN) {
-        sendJson(session.ws, {
-          type: 'error',
-          code: 'E_REALTIME_SNAPSHOT_FAILED',
-          message: 'Failed to load personal realtime snapshot.',
-          scope: 'personal',
-        } satisfies TelemetryRealtimeWsServerMessage)
-      }
-    }
-  }
-
-  async #subscribeOrganization(
+  #subscribeOrganization(
     session: DashboardClientSession,
-    organizationId: number
-  ): Promise<void> {
-    if (!Number.isInteger(organizationId) || organizationId <= 0) {
+    organizationId: number,
+    epoch?: number,
+    mode: 'legacy' | 'minuteBuckets' = 'legacy'
+  ): void {
+    if (!Number.isSafeInteger(organizationId) || organizationId <= 0) {
       sendJson(session.ws, {
         type: 'error',
         code: 'E_ORGANIZATION_NOT_FOUND',
@@ -605,50 +752,22 @@ export default class RealtimeWsGateway {
       return
     }
 
-    try {
-      const data = await this.analyticsService.getOrganizationRealtime(
-        session.userId,
-        organizationId
-      )
-      if (session.ws.readyState === WebSocket.OPEN) {
-        session.subscribedOrganizationIds.add(organizationId)
-        sendJson(session.ws, {
-          type: 'snapshot',
-          scope: 'organization',
-          organizationId,
-          data,
-        } satisfies TelemetryRealtimeWsServerMessage)
-      }
-    } catch (error) {
-      session.subscribedOrganizationIds.delete(organizationId)
-      if (error instanceof OrganizationNotFoundException) {
-        sendJson(session.ws, {
-          type: 'error',
-          code: 'E_ORGANIZATION_NOT_FOUND',
-          message: error.message,
-          scope: 'organization',
-          organizationId,
-        } satisfies TelemetryRealtimeWsServerMessage)
-        return
-      }
-
-      sendJson(session.ws, {
-        type: 'error',
-        code: 'E_REALTIME_SNAPSHOT_FAILED',
-        message: 'Failed to load organization realtime snapshot.',
-        scope: 'organization',
-        organizationId,
-      } satisfies TelemetryRealtimeWsServerMessage)
-    }
+    this.#dashboard.subscribe(session, { scope: 'organization', organizationId }, epoch, mode)
   }
 
-  #scheduleDirtyPush(dirtyUserIds: ReadonlySet<number>): void {
-    if (this.#dashboardSessions.size === 0 || dirtyUserIds.size === 0) {
+  #scheduleDirtyPush(
+    dirtyUserIds: ReadonlySet<number>,
+    changes: readonly RealtimeBucketChange[] = []
+  ): void {
+    if (!this.#dashboard.active || dirtyUserIds.size === 0) {
       return
     }
 
     for (const userId of dirtyUserIds) {
       this.#pendingDirtyUserIds.add(userId)
+    }
+    for (const change of changes) {
+      this.#pendingBucketChanges.set(realtimeBucketChangeKey(change), change)
     }
 
     this.#ensureFlushTimer()
@@ -673,104 +792,19 @@ export default class RealtimeWsGateway {
       return
     }
 
-    if (this.#pendingDirtyUserIds.size === 0 || this.#dashboardSessions.size === 0) {
+    if (this.#pendingDirtyUserIds.size === 0 || !this.#dashboard.active) {
       this.#pendingDirtyUserIds.clear()
+      this.#pendingBucketChanges.clear()
       return
     }
 
     this.#flushInFlight = true
-    const dirtyUserIds = [...this.#pendingDirtyUserIds]
-    const dirtyUserSet = new Set<number>(dirtyUserIds)
+    const users = new Set(this.#pendingDirtyUserIds)
+    const changes = [...this.#pendingBucketChanges.values()]
     this.#pendingDirtyUserIds.clear()
-
+    this.#pendingBucketChanges.clear()
     try {
-      await this.realtimeStore.ensureHydrated(this.telemetryStore)
-
-      const personalSessionsByUserId = new Map<number, DashboardClientSession[]>()
-      const orgSessionsByOrgId = new Map<number, DashboardClientSession[]>()
-
-      for (const session of this.#dashboardSessions) {
-        if (session.ws.readyState !== WebSocket.OPEN) {
-          continue
-        }
-
-        if (session.subscribedPersonal && dirtyUserSet.has(session.userId)) {
-          const list = personalSessionsByUserId.get(session.userId) ?? []
-          list.push(session)
-          personalSessionsByUserId.set(session.userId, list)
-        }
-
-        for (const orgId of session.subscribedOrganizationIds) {
-          const list = orgSessionsByOrgId.get(orgId) ?? []
-          list.push(session)
-          orgSessionsByOrgId.set(orgId, list)
-        }
-      }
-
-      const personalTasks = [...personalSessionsByUserId.entries()].map(
-        async ([userId, sessions]) => {
-          const data = await this.analyticsService.getPersonalRealtime(userId)
-          for (const session of sessions) {
-            if (session.subscribedPersonal && session.ws.readyState === WebSocket.OPEN) {
-              sendJson(session.ws, {
-                type: 'snapshot',
-                scope: 'personal',
-                data,
-              } satisfies TelemetryRealtimeWsServerMessage)
-            }
-          }
-        }
-      )
-
-      const candidateOrgIds = [...orgSessionsByOrgId.keys()]
-      const orgTask = async () => {
-        if (candidateOrgIds.length === 0) {
-          return
-        }
-
-        const affectedOrgIds = await this.organizationRepository.findOrganizationIdsContainingUsers(
-          candidateOrgIds,
-          dirtyUserIds
-        )
-
-        await Promise.all(
-          affectedOrgIds.map(async (orgId) => {
-            const subscribers = orgSessionsByOrgId.get(orgId)
-            if (!subscribers || subscribers.length === 0) {
-              return
-            }
-
-            const members = await this.organizationRepository.listMembers(orgId)
-            const memberIdSet = new Set<number>(members.map((member) => member.userId))
-            const data = this.realtimeStore.buildOrganizationSnapshot(
-              members.map((member) => ({
-                userId: member.userId,
-                displayName: member.displayName,
-              }))
-            )
-
-            for (const session of subscribers) {
-              if (!session.subscribedOrganizationIds.has(orgId)) {
-                continue
-              }
-              if (!memberIdSet.has(session.userId)) {
-                session.subscribedOrganizationIds.delete(orgId)
-                continue
-              }
-              if (session.ws.readyState === WebSocket.OPEN) {
-                sendJson(session.ws, {
-                  type: 'snapshot',
-                  scope: 'organization',
-                  organizationId: orgId,
-                  data,
-                } satisfies TelemetryRealtimeWsServerMessage)
-              }
-            }
-          })
-        )
-      }
-
-      await Promise.all([...personalTasks, orgTask()])
+      await this.#dashboard.dirty(users, changes)
     } catch {
       // Snapshot push failures should not crash the background debounce loop.
     } finally {
@@ -801,6 +835,16 @@ function firstHeaderValue(value: string | string[] | undefined): string | null {
   return null
 }
 
+function realtimeBucketChangeKey(change: RealtimeBucketChange): string {
+  return [
+    change.ownerUserId,
+    change.minuteBucketMs,
+    change.deviceId ?? '',
+    change.projectKey ?? '',
+    change.labelOnly ?? '',
+  ].join('\0')
+}
+
 function extractClientIp(req: IncomingMessage): string | null {
   const forwarded = firstHeaderValue(req.headers['x-forwarded-for'])
   if (forwarded) {
@@ -812,16 +856,18 @@ function extractClientIp(req: IncomingMessage): string | null {
   return req.socket?.remoteAddress ?? null
 }
 
-function parseJsonObject(rawData: RawData): Record<string, unknown> | null {
+function frameText(rawData: RawData): string {
+  return typeof rawData === 'string'
+    ? rawData
+    : Buffer.isBuffer(rawData)
+      ? rawData.toString('utf8')
+      : Array.isArray(rawData)
+        ? Buffer.concat(rawData).toString('utf8')
+        : Buffer.from(rawData).toString('utf8')
+}
+
+function parseJsonObject(text: string): Record<string, unknown> | null {
   try {
-    const text =
-      typeof rawData === 'string'
-        ? rawData
-        : Buffer.isBuffer(rawData)
-          ? rawData.toString('utf8')
-          : Array.isArray(rawData)
-            ? Buffer.concat(rawData).toString('utf8')
-            : Buffer.from(rawData).toString('utf8')
     const parsed = JSON.parse(text) as unknown
     if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
       return null
@@ -834,45 +880,60 @@ function parseJsonObject(rawData: RawData): Record<string, unknown> | null {
 
 function sendJson(
   ws: WebSocket,
-  payload: TelemetryIngestWsServerMessage | TelemetryRealtimeWsServerMessage
-): void {
+  payload: TelemetryIngestWsServerMessage | TelemetryRealtimeWsServerMessage,
+  maxBufferedBytes?: number
+): boolean {
   if (ws.readyState !== WebSocket.OPEN) {
-    return
+    return false
   }
   try {
-    ws.send(JSON.stringify(payload))
+    const encoded = JSON.stringify(payload)
+    if (
+      maxBufferedBytes !== undefined &&
+      ws.bufferedAmount + Buffer.byteLength(encoded, 'utf8') > maxBufferedBytes
+    ) {
+      closeSlowDashboardSocket(ws)
+      return false
+    }
+    ws.send(encoded)
+    return true
   } catch {
     // Ignore transient send errors on closing sockets.
+    return false
   }
 }
 
-function extractValidationMessage(error: unknown): string {
-  if (error instanceof vineErrors.E_VALIDATION_ERROR) {
-    const messages = error.messages as unknown
-    if (Array.isArray(messages) && messages.length > 0) {
-      const first = messages[0] as { message?: string } | undefined
-      if (first && typeof first.message === 'string' && first.message.length > 0) {
-        return first.message
-      }
-    }
-    return error.message
+function closeSlowDashboardSocket(ws: WebSocket): void {
+  try {
+    ws.close(SLOW_DASHBOARD_CLOSE_CODE, 'Slow dashboard client. Reconnect to resync.')
+    const timeout = setTimeout(() => ws.terminate(), 1_000)
+    timeout.unref?.()
+  } catch {
+    ws.terminate()
   }
-  if (error instanceof Error && error.message) {
-    return error.message
-  }
-  return 'Payload validation failed.'
 }
 
 function classifyTurnsIngestError(
   seq: number,
   error: unknown
 ): Extract<TelemetryIngestWsServerMessage, { type: 'turns_error' }> {
+  if (error instanceof TelemetryRateLimitException) {
+    return {
+      type: 'turns_error',
+      seq,
+      code: error.code ?? 'E_TELEMETRY_RATE_LIMITED',
+      message: error.message,
+      retryable: true,
+      retryAfterMs: error.retryAfterMs,
+    }
+  }
+
   if (error instanceof vineErrors.E_VALIDATION_ERROR) {
     return {
       type: 'turns_error',
       seq,
       code: 'E_VALIDATION_ERROR',
-      message: extractValidationMessage(error),
+      message: validationMessage(error),
       retryable: false,
     }
   }

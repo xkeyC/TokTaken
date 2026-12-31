@@ -1,3 +1,4 @@
+import { wire, type TurnFixture } from '#tests/helpers/wire'
 import { randomUUID } from 'node:crypto'
 import app from '@adonisjs/core/services/app'
 import db from '@adonisjs/lucid/services/db'
@@ -143,19 +144,20 @@ test.group('GET /api/v1/analytics/personal (PostgreSQL functional)', (group) => 
     const t2End = new Date(nowMs - 30 * 60 * 1000 + 4000).toISOString()
 
     // Turn 1 on User A Device 1 (claude-code): 2 requests (main ok + subagent error)
-    const turnA1: TelemetryTurnIngestInput = {
-      sessionId: `sess-a1-${suffix}`,
-      turnId: `turn-a1-${suffix}`,
+    const turnA1: TurnFixture = {
+      identityVersion: 2 as const,
+      sessionId: wire(`sess-a1-${suffix}`),
+      turnId: wire(`turn-a1-${suffix}`),
       harness: 'claude-code',
       harnessVersion: '2.1.4',
-      projectKey: 'toktaken',
+      projectId: wire('toktaken'),
       status: 'completed',
       startedAt: t1Start,
       endedAt: t1End,
       durationMs: 8000,
       requests: [
         {
-          requestId: 'req-a1-main',
+          requestId: wire('req-a1-main'),
           sequence: 0,
           provider: 'anthropic',
           model: 'claude-sonnet-4-6',
@@ -177,7 +179,7 @@ test.group('GET /api/v1/analytics/personal (PostgreSQL functional)', (group) => 
           },
         },
         {
-          requestId: 'req-a1-sub',
+          requestId: wire('req-a1-sub'),
           sequence: 1,
           provider: 'anthropic',
           model: 'claude-opus-4-6',
@@ -202,19 +204,20 @@ test.group('GET /api/v1/analytics/personal (PostgreSQL functional)', (group) => 
     }
 
     // Turn 2 on User A Device 2 (antigravity): 1 compact request
-    const turnA2: TelemetryTurnIngestInput = {
-      sessionId: `sess-a2-${suffix}`,
-      turnId: `turn-a2-${suffix}`,
+    const turnA2: TurnFixture = {
+      identityVersion: 2 as const,
+      sessionId: wire(`sess-a2-${suffix}`),
+      turnId: wire(`turn-a2-${suffix}`),
       harness: 'antigravity',
       harnessVersion: '1.8.2',
-      projectKey: 'agent-runtime',
+      projectId: wire('agent-runtime'),
       status: 'completed',
       startedAt: t2Start,
       endedAt: t2End,
       durationMs: 4000,
       requests: [
         {
-          requestId: 'req-a2-compact',
+          requestId: wire('req-a2-compact'),
           sequence: 0,
           provider: 'google',
           model: 'gemini-4-neon',
@@ -235,18 +238,19 @@ test.group('GET /api/v1/analytics/personal (PostgreSQL functional)', (group) => 
     }
 
     // Turn 3 on User B Device 1 (must NEVER appear in User A's analytics!)
-    const turnB1: TelemetryTurnIngestInput = {
-      sessionId: `sess-b1-${suffix}`,
-      turnId: `turn-b1-${suffix}`,
+    const turnB1: TurnFixture = {
+      identityVersion: 2 as const,
+      sessionId: wire(`sess-b1-${suffix}`),
+      turnId: wire(`turn-b1-${suffix}`),
       harness: 'codex',
-      projectKey: 'secret-other-user',
+      projectId: wire('secret-other-user'),
       status: 'completed',
       startedAt: t2Start,
       endedAt: t2End,
       durationMs: 9999,
       requests: [
         {
-          requestId: 'req-b1-main',
+          requestId: wire('req-b1-main'),
           sequence: 0,
           provider: 'openai',
           model: 'gpt-5.2-codex',
@@ -456,8 +460,7 @@ test.group('GET /api/v1/analytics/personal (PostgreSQL functional)', (group) => 
 
       const firstTurnCountRow = await db
         .from('telemetry_turns')
-        .where('scope_type', 'personal')
-        .where('scope_id', String(seedUser.id))
+        .where('owner_user_id', seedUser.id)
         .count('* as total')
         .first()
       const firstTurnCount = Number(firstTurnCountRow?.total ?? 0)
@@ -473,8 +476,7 @@ test.group('GET /api/v1/analytics/personal (PostgreSQL functional)', (group) => 
 
       const secondTurnCountRow = await db
         .from('telemetry_turns')
-        .where('scope_type', 'personal')
-        .where('scope_id', String(seedUser.id))
+        .where('owner_user_id', seedUser.id)
         .count('* as total')
         .first()
       assert.equal(Number(secondTurnCountRow?.total ?? 0), 200)
@@ -626,17 +628,18 @@ test.group(
         .post('/api/v1/ingest/turns')
         .header('Authorization', `Bearer ${ownerDeviceKey}`)
         .json({
-          sessionId: `org-sess-owner-${suffix}`,
-          turnId: `org-turn-owner-${suffix}`,
+          identityVersion: 2 as const,
+          sessionId: wire(`org-sess-owner-${suffix}`),
+          turnId: wire(`org-turn-owner-${suffix}`),
           harness: 'claude-code',
-          projectKey: 'private-owner-repo',
+          projectId: wire('private-owner-repo'),
           status: 'completed',
           startedAt: tStart,
           endedAt: tEnd,
           durationMs: 3000,
           requests: [
             {
-              requestId: 'req-owner-1',
+              requestId: wire('req-owner-1'),
               sequence: 0,
               provider: 'anthropic',
               model: 'claude-sonnet-4-6',
@@ -663,17 +666,18 @@ test.group(
         .post('/api/v1/ingest/turns')
         .header('Authorization', `Bearer ${memberDeviceKey}`)
         .json({
-          sessionId: `org-sess-member-${suffix}`,
-          turnId: `org-turn-member-${suffix}`,
+          identityVersion: 2 as const,
+          sessionId: wire(`org-sess-member-${suffix}`),
+          turnId: wire(`org-turn-member-${suffix}`),
           harness: 'codex',
-          projectKey: 'private-member-repo',
+          projectId: wire('private-member-repo'),
           status: 'completed',
           startedAt: tStart,
           endedAt: tEnd,
           durationMs: 5000,
           requests: [
             {
-              requestId: 'req-member-1',
+              requestId: wire('req-member-1'),
               sequence: 0,
               provider: 'openai',
               model: 'gpt-5.2-codex',
@@ -700,8 +704,9 @@ test.group(
         .post('/api/v1/ingest/turns')
         .header('Authorization', `Bearer ${outsiderDeviceKey}`)
         .json({
-          sessionId: `org-sess-outsider-${suffix}`,
-          turnId: `org-turn-outsider-${suffix}`,
+          identityVersion: 2 as const,
+          sessionId: wire(`org-sess-outsider-${suffix}`),
+          turnId: wire(`org-turn-outsider-${suffix}`),
           harness: 'codex',
           status: 'completed',
           startedAt: tStart,
@@ -709,7 +714,7 @@ test.group(
           durationMs: 2000,
           requests: [
             {
-              requestId: 'req-outsider-1',
+              requestId: wire('req-outsider-1'),
               sequence: 0,
               provider: 'openai',
               model: 'gpt-5.2-codex',
@@ -746,6 +751,18 @@ test.group(
       orgRes.assertStatus(200)
 
       const body = unwrapData<OrganizationAnalyticsDashboardResponse>(orgRes.body())
+      assert.notProperty(body.summary, 'activeProjectCount')
+      for (const key of [
+        wire('private-owner-repo'),
+        wire('private-member-repo'),
+        'projectId',
+        'projectNames',
+        'projects',
+        'maskedLabel',
+        'alias',
+      ]) {
+        assert.notInclude(orgRes.text(), key)
+      }
       assert.equal(body.organization.id, orgId)
       assert.equal(body.organization.memberCount, 3)
       assert.equal(body.organization.role, 'member')
@@ -927,17 +944,18 @@ test.group(
         .post('/api/v1/ingest/turns')
         .header('Authorization', `Bearer ${ownerDevice1Key}`)
         .json({
-          sessionId: `ov-s1-${suffix}`,
-          turnId: `ov-t1-${suffix}`,
+          identityVersion: 2 as const,
+          sessionId: wire(`ov-s1-${suffix}`),
+          turnId: wire(`ov-t1-${suffix}`),
           harness: 'claude-code',
-          projectKey: 'toktaken',
+          projectId: wire('toktaken'),
           status: 'completed',
           startedAt: todayT1Start,
           endedAt: todayT1End,
           durationMs: 6000,
           requests: [
             {
-              requestId: 'ov-req-1',
+              requestId: wire('ov-req-1'),
               sequence: 0,
               provider: 'anthropic',
               model: 'claude-sonnet-4-6',
@@ -965,17 +983,18 @@ test.group(
         .post('/api/v1/ingest/turns')
         .header('Authorization', `Bearer ${ownerDevice2Key}`)
         .json({
-          sessionId: `ov-s2-${suffix}`,
-          turnId: `ov-t2-${suffix}`,
+          identityVersion: 2 as const,
+          sessionId: wire(`ov-s2-${suffix}`),
+          turnId: wire(`ov-t2-${suffix}`),
           harness: 'antigravity',
-          projectKey: 'agent-runtime',
+          projectId: wire('agent-runtime'),
           status: 'completed',
           startedAt: todayT2Start,
           endedAt: todayT2End,
           durationMs: 4000,
           requests: [
             {
-              requestId: 'ov-req-2',
+              requestId: wire('ov-req-2'),
               sequence: 0,
               provider: 'anthropic',
               model: 'claude-sonnet-4-6',
@@ -1000,17 +1019,18 @@ test.group(
         .post('/api/v1/ingest/turns')
         .header('Authorization', `Bearer ${ownerDevice1Key}`)
         .json({
-          sessionId: `ov-s3-${suffix}`,
-          turnId: `ov-t3-${suffix}`,
+          identityVersion: 2 as const,
+          sessionId: wire(`ov-s3-${suffix}`),
+          turnId: wire(`ov-t3-${suffix}`),
           harness: 'claude-code',
-          projectKey: 'toktaken',
+          projectId: wire('toktaken'),
           status: 'completed',
           startedAt: yestBeforeStart,
           endedAt: yestBeforeEnd,
           durationMs: 5000,
           requests: [
             {
-              requestId: 'ov-req-3',
+              requestId: wire('ov-req-3'),
               sequence: 0,
               provider: 'anthropic',
               model: 'claude-sonnet-4-6',
@@ -1035,17 +1055,18 @@ test.group(
         .post('/api/v1/ingest/turns')
         .header('Authorization', `Bearer ${ownerDevice1Key}`)
         .json({
-          sessionId: `ov-s4-${suffix}`,
-          turnId: `ov-t4-${suffix}`,
+          identityVersion: 2 as const,
+          sessionId: wire(`ov-s4-${suffix}`),
+          turnId: wire(`ov-t4-${suffix}`),
           harness: 'claude-code',
-          projectKey: 'after-cutoff-proj',
+          projectId: wire('after-cutoff-proj'),
           status: 'completed',
           startedAt: yestAfterStart,
           endedAt: yestAfterEnd,
           durationMs: 9000,
           requests: [
             {
-              requestId: 'ov-req-4',
+              requestId: wire('ov-req-4'),
               sequence: 0,
               provider: 'anthropic',
               model: 'claude-sonnet-4-6',
@@ -1070,17 +1091,18 @@ test.group(
         .post('/api/v1/ingest/turns')
         .header('Authorization', `Bearer ${memberDeviceKey}`)
         .json({
-          sessionId: `ov-sm-${suffix}`,
-          turnId: `ov-tm-${suffix}`,
+          identityVersion: 2 as const,
+          sessionId: wire(`ov-sm-${suffix}`),
+          turnId: wire(`ov-tm-${suffix}`),
           harness: 'codex',
-          projectKey: 'billing-engine',
+          projectId: wire('billing-engine'),
           status: 'completed',
           startedAt: todayT2Start,
           endedAt: todayT2End,
           durationMs: 2000,
           requests: [
             {
-              requestId: 'ov-req-m1',
+              requestId: wire('ov-req-m1'),
               sequence: 0,
               provider: 'openai',
               model: 'gpt-5.2-codex',
@@ -1185,7 +1207,7 @@ test.group(
       assert.equal(org.today.turnCount, 3)
       assert.equal(org.today.requestCount, 3)
       assert.equal(org.today.activeMemberCount, 2)
-      assert.equal(org.today.activeProjectCount, 3) // toktaken, agent-runtime, billing-engine
+      assert.notProperty(org.today, 'activeProjectCount')
       assert.equal(org.today.avgTurnDurationMs, 4000) // (6000 + 4000 + 2000) / 3
       assert.equal(org.today.totalTurnDurationMs, 12000) // 6000 + 4000 + 2000
       assert.equal(org.today.activeTurnDurationMemberCount, 2)
@@ -1246,17 +1268,18 @@ test.group(
           .post('/api/v1/ingest/turns')
           .header('Authorization', `Bearer ${dQuiet.deviceKey}`)
           .json({
-            sessionId: `ov-sq-${suffix}`,
-            turnId: `ov-tq-zero-${suffix}`,
+            identityVersion: 2 as const,
+            sessionId: wire(`ov-sq-${suffix}`),
+            turnId: wire(`ov-tq-zero-${suffix}`),
             harness: 'antigravity-cli',
-            projectKey: 'backfill-proj',
+            projectId: wire('backfill-proj'),
             status: 'completed',
             startedAt: todayT2Start,
             endedAt: todayT2Start,
             durationMs: 0,
             requests: [
               {
-                requestId: 'ov-req-q0',
+                requestId: wire('ov-req-q0'),
                 sequence: 0,
                 provider: 'google',
                 model: 'gemini-4-neon',
@@ -1280,17 +1303,18 @@ test.group(
           .post('/api/v1/ingest/turns')
           .header('Authorization', `Bearer ${ownerDevice1Key}`)
           .json({
-            sessionId: `ov-s-out-${suffix}`,
-            turnId: `ov-t-out-${suffix}`,
+            identityVersion: 2 as const,
+            sessionId: wire(`ov-s-out-${suffix}`),
+            turnId: wire(`ov-t-out-${suffix}`),
             harness: 'antigravity-cli',
-            projectKey: 'toktaken',
+            projectId: wire('toktaken'),
             status: 'completed',
             startedAt: todayT2Start,
             endedAt: todayT2End,
             durationMs: 7_200_000,
             requests: [
               {
-                requestId: 'ov-req-out',
+                requestId: wire('ov-req-out'),
                 sequence: 0,
                 provider: 'google',
                 model: 'gemini-4-neon',
@@ -1454,17 +1478,18 @@ test.group(
         .post('/api/v1/ingest/turns')
         .header('Authorization', `Bearer ${ownerDeviceKey}`)
         .json({
-          sessionId: `tr-s-multi-${suffix}`,
-          turnId: `tr-t-multi-${suffix}`,
+          identityVersion: 2 as const,
+          sessionId: wire(`tr-s-multi-${suffix}`),
+          turnId: wire(`tr-t-multi-${suffix}`),
           harness: 'claude-code',
-          projectKey: 'toktaken',
+          projectId: wire('toktaken'),
           status: 'completed',
           startedAt: multiModelAt,
           endedAt: multiModelEnd,
           durationMs: 5000,
           requests: [
             {
-              requestId: 'tr-req-sonnet',
+              requestId: wire('tr-req-sonnet'),
               sequence: 0,
               provider: 'anthropic',
               model: 'claude-sonnet-4-6',
@@ -1481,7 +1506,7 @@ test.group(
               },
             },
             {
-              requestId: 'tr-req-opus',
+              requestId: wire('tr-req-opus'),
               sequence: 1,
               provider: 'anthropic',
               model: 'claude-opus-4-6',
@@ -1508,8 +1533,9 @@ test.group(
         .post('/api/v1/ingest/turns')
         .header('Authorization', `Bearer ${ownerDeviceKey}`)
         .json({
-          sessionId: `tr-s-prev-${suffix}`,
-          turnId: `tr-t-prev-${suffix}`,
+          identityVersion: 2 as const,
+          sessionId: wire(`tr-s-prev-${suffix}`),
+          turnId: wire(`tr-t-prev-${suffix}`),
           harness: 'claude-code',
           status: 'completed',
           startedAt: prev7dAt,
@@ -1517,7 +1543,7 @@ test.group(
           durationMs: 2000,
           requests: [
             {
-              requestId: 'tr-req-prev',
+              requestId: wire('tr-req-prev'),
               sequence: 0,
               provider: 'anthropic',
               model: 'claude-sonnet-4-6',
@@ -1543,8 +1569,9 @@ test.group(
         .post('/api/v1/ingest/turns')
         .header('Authorization', `Bearer ${ownerDeviceKey}`)
         .json({
-          sessionId: `tr-s-old-${suffix}`,
-          turnId: `tr-t-old-${suffix}`,
+          identityVersion: 2 as const,
+          sessionId: wire(`tr-s-old-${suffix}`),
+          turnId: wire(`tr-t-old-${suffix}`),
           harness: 'claude-code',
           status: 'completed',
           startedAt: ancientAt,
@@ -1552,7 +1579,7 @@ test.group(
           durationMs: 1000,
           requests: [
             {
-              requestId: 'tr-req-old',
+              requestId: wire('tr-req-old'),
               sequence: 0,
               provider: 'anthropic',
               model: 'claude-sonnet-4-6',
@@ -1577,8 +1604,9 @@ test.group(
         .post('/api/v1/ingest/turns')
         .header('Authorization', `Bearer ${memberDeviceKey}`)
         .json({
-          sessionId: `tr-s-mem-${suffix}`,
-          turnId: `tr-t-mem-${suffix}`,
+          identityVersion: 2 as const,
+          sessionId: wire(`tr-s-mem-${suffix}`),
+          turnId: wire(`tr-t-mem-${suffix}`),
           harness: 'codex',
           status: 'completed',
           startedAt: memberDayAt,
@@ -1586,7 +1614,7 @@ test.group(
           durationMs: 1000,
           requests: [
             {
-              requestId: 'tr-req-mem',
+              requestId: wire('tr-req-mem'),
               sequence: 0,
               provider: 'openai',
               model: 'gpt-5.2-codex',
@@ -1698,17 +1726,18 @@ test.group(
         .post('/api/v1/ingest/turns')
         .header('Authorization', `Bearer ${ownerDeviceKey}`)
         .json({
-          sessionId: `rt-s-owner-${suffix}`,
-          turnId: `rt-t-owner-${suffix}`,
+          identityVersion: 2 as const,
+          sessionId: wire(`rt-s-owner-${suffix}`),
+          turnId: wire(`rt-t-owner-${suffix}`),
           harness: 'claude-code',
-          projectKey: 'toktaken-core',
+          projectId: wire('toktaken-core'),
           status: 'completed',
           startedAt: ownerRecentStart,
           endedAt: ownerRecentEnd,
           durationMs: 5000,
           requests: [
             {
-              requestId: 'rt-req-owner-1',
+              requestId: wire('rt-req-owner-1'),
               sequence: 0,
               provider: 'anthropic',
               model: 'claude-sonnet-4-6',
@@ -1719,7 +1748,7 @@ test.group(
               usage: { inputTokens: 50_000, outputTokens: 10_000 },
             },
             {
-              requestId: 'rt-req-owner-2',
+              requestId: wire('rt-req-owner-2'),
               sequence: 1,
               provider: 'anthropic',
               model: 'claude-opus-4-6',
@@ -1739,8 +1768,9 @@ test.group(
         .post('/api/v1/ingest/turns')
         .header('Authorization', `Bearer ${ownerDeviceKey}`)
         .json({
-          sessionId: `rt-s-stale-${suffix}`,
-          turnId: `rt-t-stale-${suffix}`,
+          identityVersion: 2 as const,
+          sessionId: wire(`rt-s-stale-${suffix}`),
+          turnId: wire(`rt-t-stale-${suffix}`),
           harness: 'claude-code',
           status: 'completed',
           startedAt: ownerStaleAt,
@@ -1748,7 +1778,7 @@ test.group(
           durationMs: 1000,
           requests: [
             {
-              requestId: 'rt-req-stale',
+              requestId: wire('rt-req-stale'),
               sequence: 0,
               provider: 'anthropic',
               model: 'claude-sonnet-4-6',
@@ -1768,17 +1798,18 @@ test.group(
         .post('/api/v1/ingest/turns')
         .header('Authorization', `Bearer ${memberDeviceKey}`)
         .json({
-          sessionId: `rt-s-mem-${suffix}`,
-          turnId: `rt-t-mem-${suffix}`,
+          identityVersion: 2 as const,
+          sessionId: wire(`rt-s-mem-${suffix}`),
+          turnId: wire(`rt-t-mem-${suffix}`),
           harness: 'codex',
-          projectKey: 'agent-sdk',
+          projectId: wire('agent-sdk'),
           status: 'completed',
           startedAt: memberRecentAt,
           endedAt: memberRecentAt,
           durationMs: 1000,
           requests: [
             {
-              requestId: 'rt-req-mem',
+              requestId: wire('rt-req-mem'),
               sequence: 0,
               provider: 'openai',
               model: 'gpt-5.2-codex',
@@ -1798,8 +1829,9 @@ test.group(
         .post('/api/v1/ingest/turns')
         .header('Authorization', `Bearer ${outsiderDeviceKey}`)
         .json({
-          sessionId: `rt-s-out-${suffix}`,
-          turnId: `rt-t-out-${suffix}`,
+          identityVersion: 2 as const,
+          sessionId: wire(`rt-s-out-${suffix}`),
+          turnId: wire(`rt-t-out-${suffix}`),
           harness: 'codex',
           status: 'completed',
           startedAt: outsiderRecentAt,
@@ -1807,7 +1839,7 @@ test.group(
           durationMs: 1000,
           requests: [
             {
-              requestId: 'rt-req-out',
+              requestId: wire('rt-req-out'),
               sequence: 0,
               provider: 'openai',
               model: 'gpt-5.2-codex',
@@ -1862,9 +1894,9 @@ test.group(
       assert.equal(personal.rankings.devices![0]!.medianTokens, 84_000)
       assert.equal(personal.rankings.devices![0]!.maxTokens, 84_000)
       assert.closeTo(personal.rankings.devices![0]!.latestCostUsd, 0.5, 1e-4)
-      assert.lengthOf(personal.rankings.projects, 1)
-      assert.equal(personal.rankings.projects[0]!.key, 'toktaken-core')
-      assert.equal(personal.rankings.projects[0]!.latestTokens, 84_000)
+      assert.lengthOf(personal.rankings.projects!, 1)
+      assert.equal(personal.rankings.projects![0]!.key, wire('toktaken-core'))
+      assert.equal(personal.rankings.projects![0]!.latestTokens, 84_000)
 
       // 2. Organization realtime rejects non-member with 404
       const outsiderRes = await client
@@ -1900,7 +1932,7 @@ test.group(
       assert.equal(orgRealtime.totals.turnCount, 0)
       assert.equal(orgRealtime.totals.requestCount, 3)
 
-      // Organization realtime rankings include members + projects and NEVER expose private devices
+      // Organization realtime rankings contain members only
       assert.isUndefined(orgRealtime.rankings.devices)
       assert.isDefined(orgRealtime.rankings.members)
       assert.lengthOf(orgRealtime.rankings.members!, 2)
@@ -1908,9 +1940,9 @@ test.group(
       assert.equal(orgRealtime.rankings.members![0]!.latestTokens, 120_000)
       assert.equal(orgRealtime.rankings.members![1]!.key, String(owner.id))
       assert.equal(orgRealtime.rankings.members![1]!.latestTokens, 84_000)
-      assert.lengthOf(orgRealtime.rankings.projects, 2)
-      assert.equal(orgRealtime.rankings.projects[0]!.key, 'agent-sdk')
-      assert.equal(orgRealtime.rankings.projects[1]!.key, 'toktaken-core')
+      assert.deepEqual(Object.keys(orgRealtime.rankings), ['members'])
+      assert.notInclude(JSON.stringify(orgRealtime), wire('agent-sdk'))
+      assert.notInclude(JSON.stringify(orgRealtime), 'toktaken-core')
     })
   }
 )
@@ -2015,8 +2047,9 @@ test.group(
           .post('/api/v1/ingest/turns')
           .header('Authorization', `Bearer ${key}`)
           .json({
-            sessionId: `tr-s-${id}-${suffix}`,
-            turnId: `tr-t-${id}-${suffix}`,
+            identityVersion: 2 as const,
+            sessionId: wire(`tr-s-${id}-${suffix}`),
+            turnId: wire(`tr-t-${id}-${suffix}`),
             harness: 'claude-code',
             status: 'completed',
             startedAt: at,
@@ -2024,7 +2057,7 @@ test.group(
             durationMs: 1000,
             requests: [
               {
-                requestId: `tr-req-${id}`,
+                requestId: wire(`tr-req-${id}`),
                 sequence: 0,
                 provider: 'anthropic',
                 model: 'claude-sonnet-4-6',
@@ -2201,8 +2234,9 @@ test.group(
         .post('/api/v1/ingest/turns')
         .header('Authorization', `Bearer ${ownerDevice1Key}`)
         .json({
-          sessionId: `rk-s1-${suffix}`,
-          turnId: `rk-t1-${suffix}`,
+          identityVersion: 2 as const,
+          sessionId: wire(`rk-s1-${suffix}`),
+          turnId: wire(`rk-t1-${suffix}`),
           harness: 'claude-code',
           status: 'completed',
           startedAt: twoDaysAgoAt,
@@ -2210,7 +2244,7 @@ test.group(
           durationMs: 1200,
           requests: [
             {
-              requestId: 'rk-req-1',
+              requestId: wire('rk-req-1'),
               sequence: 0,
               provider: 'anthropic',
               model: 'claude-opus-4-6',
@@ -2229,8 +2263,9 @@ test.group(
         .post('/api/v1/ingest/turns')
         .header('Authorization', `Bearer ${ownerDevice2Key}`)
         .json({
-          sessionId: `rk-s2-${suffix}`,
-          turnId: `rk-t2-${suffix}`,
+          identityVersion: 2 as const,
+          sessionId: wire(`rk-s2-${suffix}`),
+          turnId: wire(`rk-t2-${suffix}`),
           harness: 'codex',
           status: 'completed',
           startedAt: twoDaysAgoAt,
@@ -2238,7 +2273,7 @@ test.group(
           durationMs: 900,
           requests: [
             {
-              requestId: 'rk-req-2',
+              requestId: wire('rk-req-2'),
               sequence: 0,
               provider: 'openai',
               model: 'gpt-4o-mini',
@@ -2257,8 +2292,9 @@ test.group(
         .post('/api/v1/ingest/turns')
         .header('Authorization', `Bearer ${memberDeviceKey}`)
         .json({
-          sessionId: `rk-s3-${suffix}`,
-          turnId: `rk-t3-${suffix}`,
+          identityVersion: 2 as const,
+          sessionId: wire(`rk-s3-${suffix}`),
+          turnId: wire(`rk-t3-${suffix}`),
           harness: 'cursor',
           status: 'completed',
           startedAt: twoDaysAgoAt,
@@ -2266,7 +2302,7 @@ test.group(
           durationMs: 800,
           requests: [
             {
-              requestId: 'rk-req-3',
+              requestId: wire('rk-req-3'),
               sequence: 0,
               provider: 'anthropic',
               model: 'claude-sonnet-4-6',
@@ -2447,8 +2483,9 @@ test.group(
           .post('/api/v1/ingest/turns')
           .header('Authorization', `Bearer ${deviceKey}`)
           .json({
-            sessionId: `hm-sess-${turnKey}-${suffix}`,
-            turnId: `hm-turn-${turnKey}-${suffix}`,
+            identityVersion: 2 as const,
+            sessionId: wire(`hm-sess-${turnKey}-${suffix}`),
+            turnId: wire(`hm-turn-${turnKey}-${suffix}`),
             harness: 'claude-code',
             status: 'completed',
             startedAt: at,
@@ -2456,7 +2493,7 @@ test.group(
             durationMs: 1000,
             requests: [
               {
-                requestId: `hm-req-${turnKey}`,
+                requestId: wire(`hm-req-${turnKey}`),
                 sequence: 0,
                 provider: 'anthropic',
                 model: 'claude-sonnet-4-6',
@@ -2592,8 +2629,9 @@ test.group('GET /api/v1/analytics/models-tools/personal (PostgreSQL functional)'
       .post('/api/v1/ingest/turns')
       .header('Authorization', `Bearer ${ownerDeviceKey}`)
       .json({
-        sessionId: `mt-sess-1-${suffix}`,
-        turnId: `mt-turn-1-${suffix}`,
+        identityVersion: 2 as const,
+        sessionId: wire(`mt-sess-1-${suffix}`),
+        turnId: wire(`mt-turn-1-${suffix}`),
         harness: 'antigravity-cli',
         status: 'completed',
         startedAt: nowIso,
@@ -2601,7 +2639,7 @@ test.group('GET /api/v1/analytics/models-tools/personal (PostgreSQL functional)'
         durationMs: 20_000,
         requests: [
           {
-            requestId: `mt-req-1-${suffix}`,
+            requestId: wire(`mt-req-1-${suffix}`),
             sequence: 0,
             provider: 'google',
             model: 'gemini-4-neon',
@@ -2627,8 +2665,9 @@ test.group('GET /api/v1/analytics/models-tools/personal (PostgreSQL functional)'
       .post('/api/v1/ingest/turns')
       .header('Authorization', `Bearer ${ownerDeviceKey}`)
       .json({
-        sessionId: `mt-sess-2-${suffix}`,
-        turnId: `mt-turn-2-${suffix}`,
+        identityVersion: 2 as const,
+        sessionId: wire(`mt-sess-2-${suffix}`),
+        turnId: wire(`mt-turn-2-${suffix}`),
         harness: 'antigravity-cli',
         status: 'completed',
         startedAt: nowIso,
@@ -2636,7 +2675,7 @@ test.group('GET /api/v1/analytics/models-tools/personal (PostgreSQL functional)'
         durationMs: 0,
         requests: [
           {
-            requestId: `mt-req-2-${suffix}`,
+            requestId: wire(`mt-req-2-${suffix}`),
             sequence: 0,
             provider: 'google',
             model: 'gemini-4-neon',
@@ -2661,8 +2700,9 @@ test.group('GET /api/v1/analytics/models-tools/personal (PostgreSQL functional)'
       .post('/api/v1/ingest/turns')
       .header('Authorization', `Bearer ${ownerDeviceKey}`)
       .json({
-        sessionId: `mt-sess-3-${suffix}`,
-        turnId: `mt-turn-3-${suffix}`,
+        identityVersion: 2 as const,
+        sessionId: wire(`mt-sess-3-${suffix}`),
+        turnId: wire(`mt-turn-3-${suffix}`),
         harness: 'claude-code',
         status: 'completed',
         startedAt: nowIso,
@@ -2670,7 +2710,7 @@ test.group('GET /api/v1/analytics/models-tools/personal (PostgreSQL functional)'
         durationMs: 7_200_000,
         requests: [
           {
-            requestId: `mt-req-3-${suffix}`,
+            requestId: wire(`mt-req-3-${suffix}`),
             sequence: 0,
             provider: 'anthropic',
             model: 'claude-opus-4-6',
@@ -2696,8 +2736,9 @@ test.group('GET /api/v1/analytics/models-tools/personal (PostgreSQL functional)'
       .post('/api/v1/ingest/turns')
       .header('Authorization', `Bearer ${otherDeviceKey}`)
       .json({
-        sessionId: `mt-sess-other-${suffix}`,
-        turnId: `mt-turn-other-${suffix}`,
+        identityVersion: 2 as const,
+        sessionId: wire(`mt-sess-other-${suffix}`),
+        turnId: wire(`mt-turn-other-${suffix}`),
         harness: 'other-harness',
         status: 'completed',
         startedAt: nowIso,
@@ -2705,7 +2746,7 @@ test.group('GET /api/v1/analytics/models-tools/personal (PostgreSQL functional)'
         durationMs: 5_000,
         requests: [
           {
-            requestId: `mt-req-other-${suffix}`,
+            requestId: wire(`mt-req-other-${suffix}`),
             sequence: 0,
             provider: 'openai',
             model: 'gpt-5',

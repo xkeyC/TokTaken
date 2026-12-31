@@ -231,25 +231,26 @@ export default class ModelPricingService {
     const { inputTokens, outputTokens, cacheReadTokens, shortWriteTokens, longWriteTokens } =
       partitionUsageTokens(usage)
 
-    const inputNanoRate = toNanoUsdPerToken(rate.input)
-    const outputNanoRate = toNanoUsdPerToken(rate.output)
-    const cacheReadNanoRate = toNanoUsdPerToken(rate.cacheRead)
-    const write5mNanoRate = toNanoUsdPerToken(rate.cacheWrite5m)
-    const write1hNanoRate = toNanoUsdPerToken(rate.cacheWrite1h)
+    const inputMicroNano = toScaledNanoRate(rate.input)
+    const outputMicroNano = toScaledNanoRate(rate.output)
+    const cacheReadMicroNano = toScaledNanoRate(rate.cacheRead)
+    const write5mMicroNano = toScaledNanoRate(rate.cacheWrite5m)
+    const write1hMicroNano = toScaledNanoRate(rate.cacheWrite1h)
 
-    const rawCostNano =
-      inputTokens * inputNanoRate +
-      outputTokens * outputNanoRate +
-      cacheReadTokens * cacheReadNanoRate +
-      shortWriteTokens * write5mNanoRate +
-      longWriteTokens * write1hNanoRate
+    const rawScaledCost =
+      toNonNegativeBigInt(inputTokens) * inputMicroNano +
+      toNonNegativeBigInt(outputTokens) * outputMicroNano +
+      toNonNegativeBigInt(cacheReadTokens) * cacheReadMicroNano +
+      toNonNegativeBigInt(shortWriteTokens) * write5mMicroNano +
+      toNonNegativeBigInt(longWriteTokens) * write1hMicroNano
 
-    const unitCacheSavingNano = Math.max(0, inputNanoRate - cacheReadNanoRate)
-    const rawSavingsNano = cacheReadTokens * unitCacheSavingNano
+    const unitCacheSavingMicroNano =
+      inputMicroNano > cacheReadMicroNano ? inputMicroNano - cacheReadMicroNano : 0n
+    const rawScaledSavings = toNonNegativeBigInt(cacheReadTokens) * unitCacheSavingMicroNano
 
     return {
-      costNanoUsd: Math.max(0, Math.round(rawCostNano)),
-      cacheSavingsNanoUsd: Math.max(0, Math.round(rawSavingsNano)),
+      costNanoUsd: scaledNanoToSafeNumber(rawScaledCost),
+      cacheSavingsNanoUsd: scaledNanoToSafeNumber(rawScaledSavings),
     }
   }
 
@@ -348,11 +349,30 @@ function partitionUsageTokens(usage: ModelUsageTokens): PartitionedUsageTokens {
   }
 }
 
-function toNanoUsdPerToken(usdPerMillion: number): number {
-  return (
-    Math.round(usdPerMillion * TOKENS_PER_MILLION) /
-    (TOKENS_PER_MILLION / NANO_USD_PER_MILLION_RATE)
-  )
+const MAX_SAFE_NANO_BIGINT = BigInt(Number.MAX_SAFE_INTEGER)
+const NANO_RATE_SCALE = BigInt(TOKENS_PER_MILLION / NANO_USD_PER_MILLION_RATE)
+const NANO_RATE_HALF_SCALE = NANO_RATE_SCALE / 2n
+
+function toScaledNanoRate(usdPerMillion: number): bigint {
+  if (!Number.isFinite(usdPerMillion) || usdPerMillion <= 0) {
+    return 0n
+  }
+  return BigInt(Math.round(usdPerMillion * TOKENS_PER_MILLION))
+}
+
+function toNonNegativeBigInt(value: number): bigint {
+  if (!Number.isFinite(value) || value <= 0) {
+    return 0n
+  }
+  return BigInt(Math.trunc(value))
+}
+
+function scaledNanoToSafeNumber(scaled: bigint): number {
+  if (scaled <= 0n) {
+    return 0
+  }
+  const rounded = (scaled + NANO_RATE_HALF_SCALE) / NANO_RATE_SCALE
+  return rounded >= MAX_SAFE_NANO_BIGINT ? Number.MAX_SAFE_INTEGER : Number(rounded)
 }
 
 function normalizeModelName(rawModel: string): string {

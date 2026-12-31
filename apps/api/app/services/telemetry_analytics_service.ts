@@ -1,4 +1,5 @@
 import { inject } from '@adonisjs/core'
+import { LOW_CONFIDENCE_TURN_CAP_MS, resolveProjectDisplayName } from '@toktaken/shared'
 import type {
   OrganizationAnalyticsDashboardResponse,
   OrganizationAnalyticsMemberItem,
@@ -44,7 +45,13 @@ import {
   buildActivityHeatmap,
   resolveActivityHeatmapWindow,
 } from '#services/activity_heatmap_aggregator'
+import {
+  readBreakdownGroups,
+  readOwnerBreakdowns,
+  readTopPairs,
+} from '#services/analytics_breakdowns'
 import ModelPricingService from '#services/model_pricing_service'
+import ProjectService from '#services/project_service'
 import {
   buildDimensionRankingItems,
   buildModelRankingItems,
@@ -54,9 +61,16 @@ import {
   formatLocalTrendBucketLabel,
   resolveOverviewTrendWindow,
 } from '#services/overview_trend_windows'
-import { buildPersonalModelsToolsAnalytics } from '#services/personal_models_tools_aggregator'
+import {
+  buildPersonalModelsToolsAnalytics,
+  MAX_PAIR_SHARES,
+  MAX_EFFORT_TOP_MODELS,
+} from '#services/personal_models_tools_aggregator'
 import { TelemetryStoreContract } from '#telemetry/contracts/telemetry_store_contract'
-import { RealtimeTelemetryStoreContract } from '#telemetry/realtime/realtime_store_contract'
+import {
+  RealtimeTelemetryStoreContract,
+  type RealtimeBucketPayload,
+} from '#telemetry/realtime/realtime_store_contract'
 
 const BUCKET_SECONDS: Readonly<Record<TimeBucketInterval, number>> = {
   '1m': 60,
@@ -80,14 +94,11 @@ const DEFAULT_BUCKET_BY_RANGE: Readonly<Record<TelemetryRangePreset, TimeBucketI
 }
 
 const BREAKDOWN_LIMIT = 12
-const COST_MODEL_BREAKDOWN_LIMIT = 100
-const RANKING_PRIMARY_LIMIT = 50
-const RANKING_MODEL_PAIR_LIMIT = 1000
+const SCATTER_POINT_LIMIT = 1_000
 const RECENT_TURNS_LIMIT = 20
 const DAY_MS = 24 * 60 * 60 * 1000
 const OVERVIEW_TREND_DAYS = 7
-/** Per-turn cap (30 min) applied to organization overview runtime totals to resist idle/sleep outliers. */
-const MAX_OVERVIEW_TURN_DURATION_MS = 30 * 60 * 1000
+const MAX_OVERVIEW_TURN_DURATION_MS = LOW_CONFIDENCE_TURN_CAP_MS
 
 /**
  * Storage-agnostic analytical service for Personal and Organization Token Analytics.
@@ -104,7 +115,8 @@ export default class TelemetryAnalyticsService {
     private readonly deviceRepository: DeviceRepository,
     private readonly organizationRepository: OrganizationRepository,
     private readonly modelPricingService: ModelPricingService,
-    private readonly realtimeStore: RealtimeTelemetryStoreContract
+    private readonly realtimeStore: RealtimeTelemetryStoreContract,
+    private readonly projects: ProjectService
   ) {}
 
   async getPersonalOverview(
@@ -123,8 +135,16 @@ export default class TelemetryAnalyticsService {
     const filters: TelemetryFilter = { ownerUserIds: [userId] }
 
     const [todaySummary, yesterdaySummary, last7d, userDevices] = await Promise.all([
-      this.telemetryStore.querySummary({ timeRange: todayRange, filters }),
-      this.telemetryStore.querySummary({ timeRange: yesterdayRange, filters }),
+      this.telemetryStore.querySummary({
+        maxTurnDurationMs: MAX_OVERVIEW_TURN_DURATION_MS,
+        timeRange: todayRange,
+        filters,
+      }),
+      this.telemetryStore.querySummary({
+        maxTurnDurationMs: MAX_OVERVIEW_TURN_DURATION_MS,
+        timeRange: yesterdayRange,
+        filters,
+      }),
       this.buildSevenDayTrend(
         filters,
         tzOffsetMinutes,
@@ -147,6 +167,7 @@ export default class TelemetryAnalyticsService {
       yesterdayRange,
       today: {
         ...todayBase,
+        activeProjectCount: todaySummary.activeProjectCount ?? 0,
         activeDeviceCount: todaySummary.activeDeviceCount ?? 0,
       },
       yesterdaySameTime,
@@ -181,7 +202,6 @@ export default class TelemetryAnalyticsService {
       prevSevenDayRange,
     } = resolveOverviewWindows(tzOffsetMinutes)
     const filters: TelemetryFilter = { ownerUserIds: memberUserIds }
-    const memberRankingLimit = Math.max(members.length, RANKING_PRIMARY_LIMIT)
 
     const [todaySummary, todayMemberBreakdowns, yesterdaySummary, last7d] = await Promise.all([
       this.telemetryStore.querySummary({
@@ -189,12 +209,7 @@ export default class TelemetryAnalyticsService {
         filters,
         maxTurnDurationMs: MAX_OVERVIEW_TURN_DURATION_MS,
       }),
-      this.telemetryStore.queryBreakdown({
-        timeRange: todayRange,
-        dimension: 'ownerUserId',
-        filters,
-        limit: memberRankingLimit,
-      }),
+      readOwnerBreakdowns(this.telemetryStore, todayRange, filters),
       this.telemetryStore.querySummary({
         timeRange: yesterdayRange,
         filters,
@@ -283,10 +298,65 @@ export default class TelemetryAnalyticsService {
       this.deviceRepository.listPersonalByOwner(userId),
     ])
 
-    return this.realtimeStore.buildPersonalSnapshot(
+    const snapshot = this.realtimeStore.buildPersonalSnapshot(
       userId,
       personalDevices.map((device) => ({ id: device.id, name: device.name }))
     )
+    const rows = snapshot.rankings.projects ?? []
+    snapshot.projectNames = await this.projects.names(
+      userId,
+      rows.map((row) => row.key)
+    )
+    for (const row of rows) row.label = snapshot.projectNames[row.key] ?? row.label
+    return snapshot
+  }
+
+  async getPersonalRealtimeBuckets(userId: number, nowMs = Date.now()) {
+    const [, personalDevices] = await Promise.all([
+      this.realtimeStore.ensureHydrated(this.telemetryStore, nowMs),
+      this.deviceRepository.listPersonalByOwner(userId),
+    ])
+
+    return this.#withProjectLabels(
+      userId,
+      this.realtimeStore.buildPersonalBucketSnapshot(
+        userId,
+        personalDevices.map((device) => ({ id: device.id, name: device.name })),
+        nowMs
+      )
+    )
+  }
+
+  async getPersonalRealtimeBucketDelta(
+    userId: number,
+    changes: Parameters<RealtimeTelemetryStoreContract['buildPersonalBucketDelta']>[2],
+    nowMs = Date.now()
+  ) {
+    const personalDevices = await this.deviceRepository.listPersonalByOwner(userId)
+    return this.#withProjectLabels(
+      userId,
+      this.realtimeStore.buildPersonalBucketDelta(
+        userId,
+        personalDevices.map((device) => ({ id: device.id, name: device.name })),
+        changes,
+        nowMs
+      )
+    )
+  }
+
+  /**
+   * The realtime store only knows project IDs. Visible project labels are replaced with the
+   * owner's directory names (alias, masked label, short code) in one batched lookup.
+   */
+  async #withProjectLabels(userId: number, payload: RealtimeBucketPayload) {
+    const visible = payload.labels.filter((label) => label[0] === 'project' && label[2] !== null)
+    if (!visible.length) return payload
+    const names = await this.projects.names(
+      userId,
+      visible.map((label) => label[1])
+    )
+    for (const label of visible) label[2] = names[label[1]] ?? label[2]
+    return payload
   }
 
   async getOrganizationRealtime(
@@ -411,71 +481,69 @@ export default class TelemetryAnalyticsService {
       ...(params.model ? { models: [params.model] } : {}),
     }
 
+    const scope = { timeRange: win.timeRange, filters: activeFilter }
+    const withDuration = {
+      ...scope,
+      includeTurnDuration: true,
+      maxTurnDurationMs: MAX_OVERVIEW_TURN_DURATION_MS,
+    }
+    const harnessModel = { dimension: 'harness', secondaryDimension: 'model' } as const
+    const effortModel = { dimension: 'reasoningEffort', secondaryDimension: 'model' } as const
     const [
       summary,
       modelBreakdowns,
       harnessBreakdowns,
       reasoningEffortBreakdowns,
-      harnessModelBreakdowns,
-      effortModelBreakdowns,
+      scatterPoints,
       harnessEffortBreakdowns,
       filterValues,
     ] = await Promise.all([
       this.telemetryStore.querySummary({
-        timeRange: win.timeRange,
-        filters: activeFilter,
+        ...scope,
         maxTurnDurationMs: MAX_OVERVIEW_TURN_DURATION_MS,
       }),
+      readBreakdownGroups(this.telemetryStore, { ...withDuration, dimension: 'model' }),
+      readBreakdownGroups(this.telemetryStore, { ...withDuration, dimension: 'harness' }),
+      readBreakdownGroups(this.telemetryStore, { ...withDuration, dimension: 'reasoningEffort' }),
       this.telemetryStore.queryBreakdown({
-        timeRange: win.timeRange,
-        dimension: 'model',
-        filters: activeFilter,
-        limit: COST_MODEL_BREAKDOWN_LIMIT,
-        includeTurnDuration: true,
-        maxTurnDurationMs: MAX_OVERVIEW_TURN_DURATION_MS,
+        ...withDuration,
+        ...harnessModel,
+        limit: SCATTER_POINT_LIMIT,
       }),
-      this.telemetryStore.queryBreakdown({
-        timeRange: win.timeRange,
-        dimension: 'harness',
-        filters: activeFilter,
-        limit: RANKING_PRIMARY_LIMIT,
-        includeTurnDuration: true,
-        maxTurnDurationMs: MAX_OVERVIEW_TURN_DURATION_MS,
-      }),
-      this.telemetryStore.queryBreakdown({
-        timeRange: win.timeRange,
-        dimension: 'reasoningEffort',
-        filters: activeFilter,
-        limit: 20,
-        includeTurnDuration: true,
-        maxTurnDurationMs: MAX_OVERVIEW_TURN_DURATION_MS,
-      }),
-      this.telemetryStore.queryBreakdown({
-        timeRange: win.timeRange,
-        dimension: 'harness',
-        secondaryDimension: 'model',
-        filters: activeFilter,
-        limit: RANKING_MODEL_PAIR_LIMIT,
-        includeTurnDuration: true,
-        maxTurnDurationMs: MAX_OVERVIEW_TURN_DURATION_MS,
-      }),
-      this.telemetryStore.queryBreakdown({
-        timeRange: win.timeRange,
-        dimension: 'reasoningEffort',
-        secondaryDimension: 'model',
-        filters: activeFilter,
-        limit: RANKING_MODEL_PAIR_LIMIT,
-      }),
-      this.telemetryStore.queryBreakdown({
-        timeRange: win.timeRange,
+      readTopPairs(this.telemetryStore, {
+        ...scope,
         dimension: 'harness',
         secondaryDimension: 'reasoningEffort',
-        filters: activeFilter,
-        limit: 500,
+        topPairs: { perKey: 1 },
       }),
       this.telemetryStore.queryFilterValues({
         timeRange: win.timeRange,
         filters: baseScopeFilter,
+      }),
+    ])
+
+    // The scatter plot is display-only. If a driver omits materialized costs, the
+    // pricing fallback needs all models used by the group, even its smallest ones.
+    const modelPairs = (
+      dimensions: typeof harnessModel | typeof effortModel,
+      rows: TelemetryBreakdownItem[],
+      topPairs: { perKey: number; perSecondaryKey: number }
+    ) => {
+      const query = { ...scope, ...dimensions }
+      return rows.some((row) => typeof row.totalCostUsd !== 'number')
+        ? readBreakdownGroups(this.telemetryStore, { ...query, includeTurnCount: false })
+        : readTopPairs(this.telemetryStore, { ...query, topPairs })
+    }
+    const [harnessModelBreakdowns, effortModelBreakdowns] = await Promise.all([
+      scatterPoints.length < SCATTER_POINT_LIMIT
+        ? scatterPoints
+        : modelPairs(harnessModel, harnessBreakdowns, {
+            perKey: MAX_PAIR_SHARES,
+            perSecondaryKey: MAX_PAIR_SHARES,
+          }),
+      modelPairs(effortModel, reasoningEffortBreakdowns, {
+        perKey: MAX_EFFORT_TOP_MODELS,
+        perSecondaryKey: 1,
       }),
     ])
 
@@ -485,6 +553,7 @@ export default class TelemetryAnalyticsService {
       harnessBreakdowns,
       reasoningEffortBreakdowns,
       harnessModelBreakdowns,
+      scatterPoints,
       effortModelBreakdowns,
       harnessEffortBreakdowns,
       modelPricingService: this.modelPricingService,
@@ -522,6 +591,7 @@ export default class TelemetryAnalyticsService {
 
     const activeFilter: TelemetryFilter = {
       ...baseScopeFilter,
+      ...(params.projectId ? { projectIds: [params.projectId] } : {}),
       ...(params.deviceId ? { deviceIds: [params.deviceId] } : {}),
       ...(params.harness ? { harnesses: [params.harness] } : {}),
       ...(params.model ? { models: [params.model] } : {}),
@@ -536,11 +606,13 @@ export default class TelemetryAnalyticsService {
       harnessBreakdown,
       deviceBreakdown,
       reasoningEffortBreakdown,
+      projectBreakdown,
       rawRecentTurns,
       filterValues,
       userDevices,
     ] = await Promise.all([
       this.telemetryStore.querySummary({
+        maxTurnDurationMs: MAX_OVERVIEW_TURN_DURATION_MS,
         timeRange,
         filters: activeFilter,
         includeCacheWriteByTtl: true,
@@ -581,6 +653,12 @@ export default class TelemetryAnalyticsService {
         limit: BREAKDOWN_LIMIT,
         includeCacheWriteByTtl: true,
       }),
+      this.telemetryStore.queryBreakdown({
+        timeRange,
+        dimension: 'projectId',
+        filters: activeFilter,
+        limit: BREAKDOWN_LIMIT,
+      }),
       this.telemetryStore.queryRecentTurns({
         timeRange,
         filters: activeFilter,
@@ -610,10 +688,21 @@ export default class TelemetryAnalyticsService {
       label: deviceMap.get(item.key)?.name ?? formatFallbackDeviceName(item.key),
     }))
 
+    const projectNames = await this.projects.names(userId, [
+      ...rawRecentTurns.map((t) => t.projectId),
+      ...projectBreakdown.map((item) => item.key),
+    ])
+    const projects = projectBreakdown.map((item) => ({
+      ...item,
+      label: projectNames[item.key] ?? resolveProjectDisplayName(null),
+    }))
     const enrichedRecentTurns: TelemetryRecentTurnItem[] = rawRecentTurns.map((turn) => {
       const device = deviceMap.get(turn.deviceId)
       return {
         ...turn,
+        projectDisplayName: turn.projectId
+          ? projectNames[turn.projectId]
+          : resolveProjectDisplayName(null),
         deviceName: device?.name ?? formatFallbackDeviceName(turn.deviceId),
         deviceKind: device?.kind ?? 'other',
       }
@@ -641,6 +730,7 @@ export default class TelemetryAnalyticsService {
         requestTypes: requestTypeBreakdown,
         harnesses: harnessBreakdown,
         devices: enrichedDevicesBreakdown,
+        projects,
         reasoningEfforts: reasoningEffortBreakdown,
       },
       recentTurns: enrichedRecentTurns,
@@ -691,8 +781,6 @@ export default class TelemetryAnalyticsService {
       ...(params.requestType ? { requestTypes: [params.requestType] } : {}),
     }
 
-    const memberBreakdownLimit = Math.max(1, Math.min(100, Math.max(members.length, 50)))
-
     const [
       rawSummary,
       rawTimeSeries,
@@ -704,6 +792,7 @@ export default class TelemetryAnalyticsService {
       filterValues,
     ] = await Promise.all([
       this.telemetryStore.querySummary({
+        maxTurnDurationMs: MAX_OVERVIEW_TURN_DURATION_MS,
         timeRange,
         filters: activeFilter,
         includeCacheWriteByTtl: true,
@@ -737,12 +826,7 @@ export default class TelemetryAnalyticsService {
         limit: BREAKDOWN_LIMIT,
         includeCacheWriteByTtl: true,
       }),
-      this.telemetryStore.queryBreakdown({
-        timeRange,
-        dimension: 'ownerUserId',
-        filters: activeFilter,
-        limit: memberBreakdownLimit,
-      }),
+      readOwnerBreakdowns(this.telemetryStore, timeRange, activeFilter),
       this.telemetryStore.queryFilterValues({ timeRange, filters: baseScopeFilter }),
     ])
 
@@ -792,8 +876,10 @@ export default class TelemetryAnalyticsService {
 
     const activeMemberCount = memberItems.filter((member) => member.totalTokens > 0).length
 
+    const organizationSummary = { ...rawSummary }
+    delete organizationSummary.activeProjectCount
     const summary: OrganizationAnalyticsSummary = {
-      ...rawSummary,
+      ...organizationSummary,
       avgTurnDurationMs: rawSummary.avgTurnDurationMs ?? null,
       cacheHitRate: computeClampedRate(
         rawSummary.cacheReadTokens,
@@ -855,7 +941,6 @@ export default class TelemetryAnalyticsService {
       requestCount: number
       errorCount: number
       avgTurnDurationMs: number | null
-      activeProjectCount: number
     }
     yesterdaySameTime: OverviewYesterdaySameTimeMetrics
     comparison: OverviewComparisonDeltas
@@ -877,7 +962,6 @@ export default class TelemetryAnalyticsService {
       requestCount: todaySummary.requestCount,
       errorCount: todaySummary.errorCount,
       avgTurnDurationMs: todaySummary.avgTurnDurationMs ?? null,
-      activeProjectCount: todaySummary.activeProjectCount ?? 0,
     }
 
     const yesterdaySameTime: OverviewYesterdaySameTimeMetrics = {
@@ -918,7 +1002,11 @@ export default class TelemetryAnalyticsService {
         tzOffsetMinutes,
         filters,
       }),
-      this.telemetryStore.querySummary({ timeRange: prevSevenDayRange, filters }),
+      this.telemetryStore.querySummary({
+        maxTurnDurationMs: MAX_OVERVIEW_TURN_DURATION_MS,
+        timeRange: prevSevenDayRange,
+        filters,
+      }),
     ])
 
     const dailyByBucketMs = indexSeriesByBucketMs(dailySeries)
@@ -1008,14 +1096,22 @@ export default class TelemetryAnalyticsService {
         tzOffsetMinutes,
         filters,
       }),
-      this.telemetryStore.querySummary({ timeRange: win.timeRange, filters }),
+      this.telemetryStore.querySummary({
+        maxTurnDurationMs: MAX_OVERVIEW_TURN_DURATION_MS,
+        timeRange: win.timeRange,
+        filters,
+      }),
       this.telemetryStore.queryTimeSeries({
         timeRange: win.previousTimeRange,
         bucket: win.bucket,
         tzOffsetMinutes,
         filters,
       }),
-      this.telemetryStore.querySummary({ timeRange: win.previousTimeRange, filters }),
+      this.telemetryStore.querySummary({
+        maxTurnDurationMs: MAX_OVERVIEW_TURN_DURATION_MS,
+        timeRange: win.previousTimeRange,
+        filters,
+      }),
     ])
 
     const currentPoints = this.buildTrendPoints(
@@ -1131,33 +1227,20 @@ export default class TelemetryAnalyticsService {
     const range: OverviewTrendRange = params.range ?? 'last_7d'
     const tzOffsetMinutes = normalizeTzOffsetMinutes(params.tzOffsetMinutes)
     const win = resolveOverviewTrendWindow(range, tzOffsetMinutes)
-    const thirdDimension = scope.mode === 'personal' ? 'deviceId' : 'ownerUserId'
-    const thirdPrimaryLimit =
-      scope.mode === 'organization'
-        ? Math.max(scope.members.length, RANKING_PRIMARY_LIMIT)
-        : RANKING_PRIMARY_LIMIT
+    const scopeQuery = { timeRange: win.timeRange, filters }
 
     const [summary, modelBreakdowns, harnessBreakdowns, thirdBreakdowns, personalDevices] =
       await Promise.all([
-        this.telemetryStore.querySummary({ timeRange: win.timeRange, filters }),
-        this.telemetryStore.queryBreakdown({
+        this.telemetryStore.querySummary({
+          maxTurnDurationMs: MAX_OVERVIEW_TURN_DURATION_MS,
           timeRange: win.timeRange,
-          dimension: 'model',
           filters,
-          limit: COST_MODEL_BREAKDOWN_LIMIT,
         }),
-        this.telemetryStore.queryBreakdown({
-          timeRange: win.timeRange,
-          dimension: 'harness',
-          filters,
-          limit: RANKING_PRIMARY_LIMIT,
-        }),
-        this.telemetryStore.queryBreakdown({
-          timeRange: win.timeRange,
-          dimension: thirdDimension,
-          filters,
-          limit: thirdPrimaryLimit,
-        }),
+        readBreakdownGroups(this.telemetryStore, { ...scopeQuery, dimension: 'model' }),
+        readBreakdownGroups(this.telemetryStore, { ...scopeQuery, dimension: 'harness' }),
+        scope.mode === 'personal'
+          ? readBreakdownGroups(this.telemetryStore, { ...scopeQuery, dimension: 'deviceId' })
+          : readOwnerBreakdowns(this.telemetryStore, win.timeRange, filters),
         scope.mode === 'personal'
           ? this.deviceRepository.listPersonalByOwner(scope.userId)
           : Promise.resolve<Device[]>([]),

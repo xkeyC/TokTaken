@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import type { OverviewTrendRange } from '@toktaken/shared'
+import type { OverviewTrendRange, WireId } from '@toktaken/shared'
 import type { OverviewCoverageCard } from '~/components/features/console/OverviewTodayKpiGrid.vue'
 import { computed, ref } from 'vue'
 import { usePersonalOverviewQuery } from '~/composables/queries/usePersonalOverviewQuery'
@@ -8,6 +8,13 @@ import { usePersonalTrendQuery } from '~/composables/queries/usePersonalTrendQue
 import { formatExactNumber, formatLocalTimeHHmm } from '~/lib/telemetry-format'
 
 const trendRange = ref<OverviewTrendRange>('last_7d')
+const editDialogOpen = ref(false)
+const editingProjectId = ref<WireId | null>(null)
+
+function openRealtimeProjectEdit(projectId: WireId) {
+  editingProjectId.value = projectId
+  editDialogOpen.value = true
+}
 
 const { overview, isInitialLoading, isLoadFailed, errorMessage, refetch } =
   usePersonalOverviewQuery()
@@ -80,10 +87,15 @@ const coverageCard = computed<OverviewCoverageCard | null>(() => {
           :is-loading="isRealtimeLoading"
           :is-error="isRealtimeError"
           @retry="refetchRealtime()"
+          @edit-project="openRealtimeProjectEdit"
         />
       </div>
       <OverviewRankingsGrid scope="personal" />
       <OverviewActivityHeatmapCard scope="personal" />
+      <ProjectAliasEditDialog
+        v-model:open="editDialogOpen"
+        :project-id="editingProjectId"
+      />
     </div>
   </div>
 </template>

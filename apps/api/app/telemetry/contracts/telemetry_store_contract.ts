@@ -28,6 +28,13 @@ export interface FlushDirtyRollupsResult {
   processedUsers: number
 }
 
+export interface RollupQueueStatus {
+  supported: boolean
+  dirtyBucketCount: number | null
+  oldestDirtyBucketAt: string | null
+  oldestEnqueuedAt: string | null
+}
+
 export interface BackfillRollupsOptions {
   ownerUserId?: number
   from?: string
@@ -78,12 +85,30 @@ export interface RealtimeSeedRecord {
   deviceId: string
   ownerUserId: number
   requestId: string
+  /** Durable telemetry identity fields used to make equal-time pagination stable. */
+  sessionId?: string
+  turnId?: string
   occurredAt: string | number | Date
-  projectKey: string | null
+  projectId: string | null
   harness: string | null
   model: string
   totalTokens: number
   costNanoUsd: number
+}
+
+export interface RealtimeSeedCursor {
+  occurredAt: string
+  deviceId: string
+  sessionId: string
+  turnId: string
+  requestId: string
+}
+
+export interface RealtimeSeedQueryOptions {
+  /** Exclusive keyset cursor in descending `(occurredAt, deviceId, sessionId, turnId, requestId)` order. */
+  after?: RealtimeSeedCursor
+  /** Requested page size. Drivers may return one additional row to signal another page. */
+  limit?: number
 }
 
 /**
@@ -112,7 +137,9 @@ export abstract class TelemetryStoreContract {
    * LLM request observations in an idempotent, append-only manner.
    */
   abstract ingestTurnBatch(
-    records: readonly TelemetryTurnIngestRecord[]
+    records: readonly TelemetryTurnIngestRecord[],
+    /** Report only committed observations for realtime reconciliation. */
+    onAccepted?: (accepted: TelemetryTurnIngestRecord[]) => void
   ): Promise<TelemetryTurnBatchIngestResponse>
 
   /**
@@ -126,7 +153,10 @@ export abstract class TelemetryStoreContract {
   abstract querySummary(query: TelemetrySummaryQuery): Promise<TelemetrySummaryMetrics>
 
   /**
-   * Execute a grouped breakdown aggregation across a single telemetry dimension.
+   * Group requests across the full range before selecting leaders or applying a page.
+   * keyPage uses an exclusive cursor over immutable dimension keys. Drivers must support
+   * pages of 1,000 groups (10,000 for pairs) and return a short page only at the end.
+   * Without keyPage this returns the existing token-ordered display slice.
    */
   abstract queryBreakdown(query: TelemetryBreakdownQuery): Promise<TelemetryBreakdownItem[]>
 
@@ -153,10 +183,13 @@ export abstract class TelemetryStoreContract {
   abstract healthCheck(): Promise<HealthDependencyStatus>
 
   /**
-   * Optional cold-start hydration hook returning lightweight request observations
-   * since `sinceIso` to pre-populate the ephemeral 35-minute real-time store.
+   * Optional bounded cold-start hydration page ordered by the stable compound cursor.
+   * Drivers may return one row beyond `limit` to signal another page.
    */
-  async queryRecentRealtimeSeeds(_sinceIso: string): Promise<RealtimeSeedRecord[]> {
+  async queryRecentRealtimeSeeds(
+    _sinceIso: string,
+    _options: RealtimeSeedQueryOptions = {}
+  ): Promise<RealtimeSeedRecord[]> {
     return []
   }
 
@@ -166,6 +199,16 @@ export abstract class TelemetryStoreContract {
    */
   async flushDirtyRollups(_options?: FlushDirtyRollupsOptions): Promise<FlushDirtyRollupsResult> {
     return { processedBuckets: 0, processedUsers: 0 }
+  }
+
+  /** Returns aggregate dirty-queue status without scanning telemetry fact tables. */
+  async getRollupQueueStatus(): Promise<RollupQueueStatus> {
+    return {
+      supported: false,
+      dirtyBucketCount: null,
+      oldestDirtyBucketAt: null,
+      oldestEnqueuedAt: null,
+    }
   }
 
   /**

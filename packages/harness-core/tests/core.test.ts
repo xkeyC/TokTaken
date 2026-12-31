@@ -1,3 +1,4 @@
+import { encode, expectedIds } from './wire-fixture.js'
 import assert from 'node:assert/strict'
 import { mkdtemp, rm } from 'node:fs/promises'
 import os from 'node:os'
@@ -5,7 +6,7 @@ import path from 'node:path'
 import { describe, it } from 'node:test'
 import type { TelemetryTurnIngestInput } from '@toktaken/shared'
 import {
-  boundIdentifier,
+  transformTurnToV2,
   createReporterLogger,
   DEFAULT_MAX_SESSIONS_PER_HARNESS,
   DEFAULT_MAX_SPOOL_FILES,
@@ -16,7 +17,7 @@ import {
   formatJsPluginVersionHeader,
   formatPluginVersionDetail,
   formatShellPluginVersionHeader,
-  loadReporterConfig,
+  loadReporterConfig, upstreamMaskKey,
   normalizeModelIdentifier,
   removeUpstreamConfig,
   REPORTER_VERSION,
@@ -92,6 +93,31 @@ describe('normalizeModelIdentifier', () => {
 })
 
 describe('sanitizeTurnPayload', () => {
+  it('preserves long measured times and degrades each malformed timing independently', () => {
+    const large = 35 * 86_400_000
+    const turn = sampleTurn({ durationMs: large, durationSource: 'derived' })
+    const request = turn.requests[0]!
+    const clean = sanitizeTurnPayload({
+      ...turn,
+      requests: [
+        { ...request, durationMs: large, ttftMs: large - 1 },
+        { ...request, durationMs: Infinity, sequence: 2_147_483_648 },
+        { ...request, ttftMs: -1 },
+      ],
+    })
+    assert.equal(clean.durationSource, 'derived')
+    assert.equal(clean.durationMs, large)
+    assert.deepEqual(clean.requests.map((req) => [req.durationMs, req.ttftMs, req.sequence]), [
+      [large, large - 1, 0],
+      [0, 1200, 1],
+      [8000, null, 0],
+    ])
+    const dirty = sanitizeTurnPayload({ ...turn, durationMs: Number.MAX_SAFE_INTEGER })
+    assert.equal(dirty.durationMs, 0)
+    assert.equal(dirty.durationSource, 'unknown')
+    assert.equal(sanitizeTurnPayload(sampleTurn()).durationSource, undefined)
+  })
+
   it('clamps reasoningTokens to outputTokens and deduplicates requestIds', () => {
     const dirty = sampleTurn({
       durationMs: -50,
@@ -131,23 +157,10 @@ describe('sanitizeTurnPayload', () => {
     assert.notEqual(clean.requests[0]?.requestId, clean.requests[1]?.requestId)
   })
 
-  it('bounds overlong requestIds deterministically as <scope>:h:<hash> without hanging on >=128-char collisions', () => {
-    const sessionId = '01a17272-2d11-724b-a6cb-fcf137f5a96a'
-    const secretTokenPrefix = 'prc1.eyJyZW1vdGUiOiJyYzEu' + 'A'.repeat(140)
-    const longIdA = `${sessionId}:${secretTokenPrefix}suffix-request-a`
-    const longIdB = `${sessionId}:${secretTokenPrefix}suffix-request-b`
-    const unscopedLong = 'eyJyZW1vdGUiOiJyYzEu' + 'B'.repeat(140)
+  it('keeps full logical IDs, including duplicate suffixes before HMAC', () => {
+    const longIdA = 'session:' + 'x'.repeat(240) + 'a'
+    const longIdB = 'session:' + 'x'.repeat(240) + 'b'
     const exact128 = 'x'.repeat(128)
-
-    assert.equal(boundIdentifier('short-id', 128), 'short-id')
-    const boundedA = boundIdentifier(longIdA, 128)
-    const boundedB = boundIdentifier(longIdB, 128)
-    assert.match(boundedA, new RegExp(`^${sessionId}:h:[0-9a-f]{24}$`))
-    assert.equal(boundedA, boundIdentifier(longIdA, 128))
-    assert.notEqual(boundedA, boundedB)
-    assert.ok(!boundedA.includes('prc1.eyJ'), 'should not leak raw token payload into requestId')
-    assert.match(boundIdentifier(unscopedLong, 128), /^h:[0-9a-f]{32}$/)
-
     const dirty = sampleTurn({
       requests: [
         {
@@ -192,11 +205,12 @@ describe('sanitizeTurnPayload', () => {
     assert.equal(clean.requests.length, 5)
     const ids = clean.requests.map((r) => r.requestId)
     assert.equal(new Set(ids).size, 5)
-    assert.equal(ids[0], boundedA)
-    assert.equal(ids[1], boundedB)
-    for (const id of ids) {
-      assert.ok(id && id.length <= 128, `expected <= 128 chars, got ${id?.length}`)
-    }
+    assert.equal(ids[0], longIdA)
+    assert.equal(ids[1], longIdB)
+    assert.equal(ids[4], exact128 + ':4')
+    const wire = transformTurnToV2(dirty, new Uint8Array(32))
+    assert.ok(wire.ok)
+    assert.equal(new Set(wire.payload.requests.map((r) => r.requestId)).size, 5)
   })
 })
 
@@ -244,13 +258,9 @@ describe('DiskSpoolStore, FileCursorStore, config, and TelemetryReporter', () =>
 
       const turn1 = sampleTurn({ turnId: 'sess-001:t:0' })
       const turn2 = sampleTurn({ turnId: 'sess-001:t:8' })
-      await spool.enqueue(turn1)
-      await spool.enqueue(turn1) // deduped
-      await spool.enqueue(turn2)
-      assert.equal(await spool.count(), 2)
-
       let callCount = 0
       const mockFetch: typeof fetch = async (input, init) => {
+        if (String(input).endsWith('/project-labels')) return Response.json({ data: JSON.parse(String(init?.body)) })
         const url =
           typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
         if (url.endsWith('/api/v1/ingest/turns/batch')) {
@@ -297,6 +307,8 @@ describe('DiskSpoolStore, FileCursorStore, config, and TelemetryReporter', () =>
         logger: createReporterLogger({ logFile: paths.logFile }),
       })
 
+      await reporter.enqueueTurns([turn1, turn1, turn2])
+      assert.equal(await spool.count(), 2)
       const summary = await reporter.flush()
       assert.equal(summary.sent, 1)
       assert.equal(summary.dropped, 1)
@@ -401,6 +413,7 @@ describe('DiskSpoolStore, FileCursorStore, config, and TelemetryReporter', () =>
       let stagingDown = true
       const calls: Array<{ url: string; auth: string | null; turnIds: string[] }> = []
       const mockFetch: typeof fetch = async (input, init) => {
+        if (String(input).endsWith('/project-labels')) return Response.json({ data: JSON.parse(String(init?.body)) })
         const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
         const headers = new Headers(init?.headers)
         const parsedBody = JSON.parse(String(init?.body)) as
@@ -491,17 +504,22 @@ describe('DiskSpoolStore, FileCursorStore, config, and TelemetryReporter', () =>
       assert.equal(secondFlush.deferred, 0)
       assert.equal(secondFlush.remaining, 0)
 
+      const ids = await Promise.all(resolved.upstreams.map(async (u) => {
+        const mask = await upstreamMaskKey(u)
+        return ['multi:t:1', 'multi:t:2'].map((turnId) => encode(sampleTurn({ turnId }), mask).turnId)
+      }))
+      assert.notDeepEqual(ids[0], ids[1])
       const prodCalls = calls.filter((c) => c.url.startsWith('https://prod.toktaken.test'))
       const stagingCalls = calls.filter((c) => c.url.startsWith('https://staging.toktaken.test'))
       assert.deepEqual(
         prodCalls.map((c) => ({ turnIds: c.turnIds, auth: c.auth })),
-        [{ turnIds: ['multi:t:1', 'multi:t:2'], auth: 'Bearer tt_dev_prod_key_123456' }]
+        [{ turnIds: ids[0], auth: 'Bearer tt_dev_prod_key_123456' }]
       )
       assert.deepEqual(
         stagingCalls.map((c) => ({ turnIds: c.turnIds, auth: c.auth })),
         [
-          { turnIds: ['multi:t:1', 'multi:t:2'], auth: 'Bearer tt_dev_staging_key_987654' }, // failed batch attempt
-          { turnIds: ['multi:t:1', 'multi:t:2'], auth: 'Bearer tt_dev_staging_key_987654' }, // recovered batch attempt
+          { turnIds: ids[1], auth: 'Bearer tt_dev_staging_key_987654' }, // failed batch attempt
+          { turnIds: ids[1], auth: 'Bearer tt_dev_staging_key_987654' }, // recovered batch attempt
         ]
       )
 
@@ -547,7 +565,7 @@ describe('DiskSpoolStore, FileCursorStore, config, and TelemetryReporter', () =>
     }
   })
 
-  it('flushes multi-turn spool chunks via /api/v1/ingest/turns/batch and isolates a single 422 bad turn via per-turn fallback', async () => {
+  it('flushes multi-turn spool chunks via /api/v1/ingest/turns/batch and isolates a single 422 bad turn via bisection', async () => {
     const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'toktaken-batch-flush-'))
     try {
       const paths = resolveReporterPaths({
@@ -570,9 +588,11 @@ describe('DiskSpoolStore, FileCursorStore, config, and TelemetryReporter', () =>
 
       // 1. Happy-path multi-turn batch flush (2 accepted + 1 duplicate in a single batch HTTP POST)
       const recordedEndpoints: string[] = []
+      const expected = await expectedIds(paths)
       let poisonedTurnId: string | null = null
 
       const mockFetch: typeof fetch = async (input, init) => {
+        if (String(input).endsWith('/project-labels')) return Response.json({ data: JSON.parse(String(init?.body)) })
         const url =
           typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
         recordedEndpoints.push(url)
@@ -592,7 +612,7 @@ describe('DiskSpoolStore, FileCursorStore, config, and TelemetryReporter', () =>
           }
 
           const results = body.turns.map((t) => {
-            const duplicate = t.turnId.endsWith(':dup')
+            const duplicate = t.turnId === expected('batch:3:dup')
             return {
               turnId: t.turnId,
               sessionId: t.sessionId,
@@ -665,10 +685,9 @@ describe('DiskSpoolStore, FileCursorStore, config, and TelemetryReporter', () =>
       assert.equal(batchSummary.remaining, 0)
       assert.deepEqual(recordedEndpoints, ['http://127.0.0.1:3333/api/v1/ingest/turns/batch'])
 
-      // 2. 422 single-bad-turn isolation: 1 poisoned turn in a batch of 3 falls back to per-turn
-      // so the 2 valid turns succeed and only the 1 poisoned turn is moved to dead-letter.
+      // The rejected batch splits into two turns and one turn. Only split the pair if rejected.
       recordedEndpoints.length = 0
-      poisonedTurnId = 'batch:bad:2'
+      poisonedTurnId = expected('batch:bad:2')
 
       await reporter.enqueueTurns([
         sampleTurn({ turnId: 'batch:good:1' }),
@@ -681,12 +700,11 @@ describe('DiskSpoolStore, FileCursorStore, config, and TelemetryReporter', () =>
       assert.equal(isolatedSummary.dropped, 1)
       assert.equal(isolatedSummary.deferred, 0)
       assert.equal(isolatedSummary.remaining, 0)
-      assert.deepEqual(recordedEndpoints, [
+      assert.deepEqual(recordedEndpoints.slice(0, 2), [
         'http://127.0.0.1:3333/api/v1/ingest/turns/batch',
-        'http://127.0.0.1:3333/api/v1/ingest/turns',
-        'http://127.0.0.1:3333/api/v1/ingest/turns',
-        'http://127.0.0.1:3333/api/v1/ingest/turns',
+        'http://127.0.0.1:3333/api/v1/ingest/turns/batch',
       ])
+      assert.ok([3, 5].includes(recordedEndpoints.length))
     } finally {
       await rm(tmpDir, { recursive: true, force: true })
     }
@@ -769,8 +787,8 @@ describe('DiskSpoolStore, FileCursorStore, config, and TelemetryReporter', () =>
         return new Response(
           JSON.stringify({
             data: {
-              turnId: 'turn-ver-1',
-              sessionId: 'sess-ver-1',
+              turnId: JSON.parse(String(init?.body)).turnId,
+              sessionId: JSON.parse(String(init?.body)).sessionId,
               deviceId: 'dev_1',
               acceptedRequests: 1,
               duplicate: false,
@@ -782,7 +800,7 @@ describe('DiskSpoolStore, FileCursorStore, config, and TelemetryReporter', () =>
       },
     })
 
-    await client.ingestTurn(sampleTurn())
+    await client.ingestTurn(encode(sampleTurn({ sessionId: 'sess-ver-1', turnId: 'turn-ver-1' })))
     const versionInfo = await client.fetchCliVersion()
 
     assert.equal(requests.length, 2)
@@ -973,12 +991,12 @@ describe('DiskSpoolStore, FileCursorStore, config, and TelemetryReporter', () =>
       )
       // Include a duplicate inside the same batch to verify intra-batch deduplication.
       const withDup = [...turns, turns[0]!, turns[1_199]!]
-      await spool.enqueueBatch(withDup, { targetUpstreams: ['default'] })
+      await spool.enqueueBatch(withDup.map((t) => encode(t)), { upstreamId: 'a'.repeat(32), targetUpstreams: ['default'] })
       assert.equal(await spool.count(), 1_200)
 
-      // Re-enqueueing a subset for an additional upstream merges delivery targets without duplicating files.
-      await spool.enqueueBatch([turns[0]!], { targetUpstreams: ['staging'] })
-      assert.equal(await spool.count(), 1_200)
+      // A second upstream has an independent identity, payload and file.
+      await spool.enqueueBatch([encode(turns[0]!, Buffer.alloc(32, 1))], { upstreamId: 'b'.repeat(32), targetUpstreams: ['staging'] })
+      assert.equal(await spool.count(), 1_201)
       const pending = await spool.countPendingByUpstream(['default', 'staging'])
       assert.deepEqual(pending, { default: 1_200, staging: 1 })
     } finally {
@@ -1005,6 +1023,7 @@ it('splits by UTF-8 body bytes and bisects a 413 without replaying accepted turn
     fetchImpl: async (_, init) => {
       const raw = String(init?.body)
       const body = JSON.parse(raw)
+      if (body.labels) return Response.json({ data: body })
       const turns: TelemetryTurnIngestInput[] = body.turns ?? [body]
       sizes.push(turns.length)
       lengths.push(Buffer.byteLength(raw))
@@ -1048,4 +1067,53 @@ it('splits by UTF-8 body bytes and bisects a 413 without replaying accepted turn
   assert.equal(summary.remaining, 0)
   assert.ok(lengths.every((n) => n <= 512 * 1024))
   assert.equal(new Set(seen).size, 12)
+})
+
+it('retains the whole turn across repeated 413s', async (t) => {
+  const homeDir = await mkdtemp(path.join(os.tmpdir(), 'toktaken-prefix-'))
+  t.after(() => rm(homeDir, { recursive: true, force: true }))
+  const paths = resolveReporterPaths({ homeDir, env: {} })
+  const config = await loadReporterConfig({
+    paths,
+    env: { TOKTAKEN_API_URL: 'http://127.0.0.1:9', TOKTAKEN_DEVICE_KEY: 'tt_dev_synthetic_key' },
+  })
+  const spool = new DiskSpoolStore(paths)
+  const requests = Array.from({ length: 501 }, (_, sequence) => ({
+    ...sampleTurn().requests[0]!,
+    requestId: 'id' + sequence,
+    sequence,
+  }))
+  const turn = sampleTurn({ requests })
+  const attempts: number[] = []
+  const reporter = new TelemetryReporter({
+    config,
+    spool,
+    logger: createReporterLogger({ logFile: paths.logFile }),
+    fetchImpl: async (_, init) => {
+      const body = JSON.parse(String(init?.body))
+      if (body.labels) return Response.json({ data: body })
+      attempts.push(body.requests.length)
+      if (attempts.length === 1) return new Response(null, { status: 413 })
+      if (attempts.length === 2) return new Response(null, { status: 413 })
+      return Response.json({
+        data: {
+          sessionId: body.sessionId,
+          turnId: body.turnId,
+          acceptedRequests: body.requests.length,
+          duplicate: false,
+          driver: 'postgres',
+          deviceId: 'device',
+        },
+      })
+    },
+  })
+  assert.equal((await reporter.reportTurnSync(turn)).status, 'spooled')
+  assert.equal((await spool.list())[0]?.payload.requests.length, 501)
+  const deferred = await reporter.flush()
+  assert.equal(deferred.deferred, 1)
+  assert.equal(deferred.remaining, 1)
+  assert.equal(deferred.dropped, 0)
+  assert.equal((await reporter.flush()).sent, 1)
+  assert.equal(await spool.count(), 0)
+  assert.deepEqual(attempts, [501, 501, 501])
 })

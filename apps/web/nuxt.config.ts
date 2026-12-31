@@ -58,6 +58,20 @@ export default defineNuxtConfig({
           href: 'https://fonts.googleapis.com/css2?family=Material+Symbols+Rounded:opsz,wght,FILL,GRAD@20..48,400,0..1,0&display=block',
         },
       ],
+      script: [
+        {
+          async: true,
+          src: 'https://www.googletagmanager.com/gtag/js?id=G-VJZTX86ZFW',
+        },
+        {
+          innerHTML: [
+            'window.dataLayer = window.dataLayer || [];',
+            'function gtag(){dataLayer.push(arguments);}',
+            "gtag('js', new Date());",
+            "gtag('config', 'G-VJZTX86ZFW');",
+          ].join('\n'),
+        },
+      ],
     },
   },
 })

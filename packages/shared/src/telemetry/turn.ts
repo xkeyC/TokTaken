@@ -1,4 +1,4 @@
-import type { AnalyticsScopeType } from '../scope/scope.js'
+import type { WireId } from './identity.js'
 
 export const NANO_USD_PER_USD = 1_000_000_000
 
@@ -28,6 +28,21 @@ export type TelemetryStopReason =
   | 'stop_sequence'
   | 'error'
   | 'other'
+
+export const TURN_DURATION_SOURCES = ['native', 'derived', 'estimated', 'unknown'] as const
+export type TurnDurationSource = (typeof TURN_DURATION_SOURCES)[number]
+export const LOW_CONFIDENCE_TURN_CAP_MS = 30 * 60 * 1000
+/** Physical sanity bound for individual observations, independent of analytics capping. */
+export const MAX_TELEMETRY_TIMING_MS = 366 * 86_400_000
+
+export function isTelemetryTiming(value: unknown): value is number {
+  return (
+    typeof value === 'number' &&
+    Number.isSafeInteger(value) &&
+    value >= 0 &&
+    value <= MAX_TELEMETRY_TIMING_MS
+  )
+}
 
 export type TelemetryTurnStatus = 'completed' | 'error' | 'cancelled' | 'max_steps'
 
@@ -93,11 +108,19 @@ export interface TelemetryTurnIngestInput {
   parentTurnId?: string
   harness: string
   harnessVersion?: string
+  /** @deprecated V2 ingest rejects this legacy field. */
   projectKey?: string
+  /** V2: wire ID of the project. Replaces projectKey, which V2 clients never send. */
+  projectId?: string | null
+  /** V2 protocol discriminator. sessionId, turnId, parentTurnId and requestId then carry wire IDs. */
+  identityVersion?: 2
   status?: TelemetryTurnStatus
   startedAt?: string
   endedAt: string
+  /** Autonomous work within this turn, excluding human waits. Zero means unknown. */
   durationMs: number
+  /** Absent/null is legacy and subject to the low-confidence cap. */
+  durationSource?: TurnDurationSource | null
   requests: TelemetryRequestInput[]
   tags?: Record<string, string>
 }
@@ -111,16 +134,13 @@ export interface TelemetryRequestRecord {
   ingestedAt: string
   deviceId: string
   ownerUserId: number
-  organizationId: number | null
-  scopeType: AnalyticsScopeType
-  scopeId: string
   sessionId: string
   turnId: string
   requestId: string
   sequence: number
   harness: string
   harnessVersion: string | null
-  projectKey: string | null
+  projectId: WireId | null
   provider: string | null
   model: string
   type: TelemetryRequestType
@@ -150,19 +170,19 @@ export interface TelemetryTurnRecord {
   ingestedAt: string
   deviceId: string
   ownerUserId: number
-  organizationId: number | null
-  scopeType: AnalyticsScopeType
-  scopeId: string
   sessionId: string
   turnId: string
   parentTurnId: string | null
   harness: string
   harnessVersion: string | null
-  projectKey: string | null
+  projectId: WireId | null
   status: TelemetryTurnStatus
   startedAt: string | null
   endedAt: string
+  /** Autonomous work within this turn, excluding human waits. Zero means unknown. */
   durationMs: number
+  /** Absent/null is legacy and subject to the low-confidence cap. */
+  durationSource?: TurnDurationSource | null
   requestCount: number
   errorRequestCount: number
   usage: NormalizedTokenUsage

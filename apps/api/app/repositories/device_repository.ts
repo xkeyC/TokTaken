@@ -1,3 +1,5 @@
+import db from '@adonisjs/lucid/services/db'
+import ProjectRepository from '#repositories/project_repository'
 import type { DeviceStatus } from '@toktaken/shared'
 import type { DateTime } from 'luxon'
 import type {
@@ -69,7 +71,11 @@ export default class DeviceRepository {
   }
 
   async delete(device: Device): Promise<void> {
-    await device.delete()
+    await db.transaction(async (trx) => {
+      await trx.from('devices').where('id', device.id).forUpdate().first()
+      await ProjectRepository.detach(trx, device.id, device.ownerUserId)
+      await device.useTransaction(trx).delete()
+    })
   }
 
   async touchLastSeen(

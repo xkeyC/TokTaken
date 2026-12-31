@@ -2,6 +2,7 @@ import { defineConfig } from '@adonisjs/auth'
 import { sessionGuard, sessionUserProvider } from '@adonisjs/auth/session'
 import { tokensGuard, tokensUserProvider } from '@adonisjs/auth/access_tokens'
 import type { InferAuthenticators, InferAuthEvents, Authenticators } from '@adonisjs/auth/types'
+import env from '#start/env'
 
 const authConfig = defineConfig({
   /**
@@ -28,7 +29,8 @@ const authConfig = defineConfig({
       /**
        * Enable persistent login using remember-me tokens.
        */
-      useRememberMeTokens: false,
+      useRememberMeTokens: true,
+      rememberMeTokensAge: env.get('REMEMBER_ME_TOKEN_AGE') ?? '30d',
 
       provider: sessionUserProvider({
         model: () => import('#models/user'),

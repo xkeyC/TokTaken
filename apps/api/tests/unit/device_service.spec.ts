@@ -1,3 +1,5 @@
+import ProjectRepository from '#repositories/project_repository'
+import { wire } from '#tests/helpers/wire'
 import { test } from '@japa/runner'
 import type {
   DeviceStatus,
@@ -494,13 +496,18 @@ test.group('DeviceAuthService & TelemetryIngestService', () => {
     )
   })
 
-  test('TelemetryIngestService authoritatively stamps deviceId, scopeType, and scopeId from AuthenticatedDeviceContext', async ({
+  test('TelemetryIngestService authoritatively stamps deviceId and ownerUserId from AuthenticatedDeviceContext', async ({
     assert,
   }) => {
     const store = new RecordingTelemetryStore()
     const pricing = new ModelPricingService()
     const realtimeStore = new MemoryRealtimeTelemetryStore(pricing, { sweepIntervalMs: 0 })
-    const ingestService = new TelemetryIngestService(store, pricing, realtimeStore)
+    const ingestService = new TelemetryIngestService(
+      store,
+      pricing,
+      realtimeStore,
+      new ProjectRepository()
+    )
 
     const deviceContext: AuthenticatedDeviceContext = {
       deviceId: '550e8400-e29b-41d4-a716-446655440000',
@@ -513,15 +520,15 @@ test.group('DeviceAuthService & TelemetryIngestService', () => {
     }
 
     const turnInput: TelemetryTurnIngestInput = {
-      sessionId: 'sess-device-01',
-      turnId: 'turn-device-01',
+      identityVersion: 2,
+      sessionId: wire('sess-device-01'),
+      turnId: wire('turn-device-01'),
       harness: 'claude-code',
-      projectKey: 'toktaken-core',
       endedAt: '2026-12-24T12:00:00.000Z',
       durationMs: 1500,
       requests: [
         {
-          requestId: 'req-device-01',
+          requestId: wire('req-device-01'),
           provider: 'anthropic',
           model: 'claude-sonnet-4',
           type: 'main',
@@ -548,11 +555,9 @@ test.group('DeviceAuthService & TelemetryIngestService', () => {
     const persisted = store.ingestedTurns[0]!
     assert.equal(persisted.turn.deviceId, deviceContext.deviceId)
     assert.equal(persisted.turn.ownerUserId, 9)
-    assert.equal(persisted.turn.organizationId, 42)
-    assert.equal(persisted.turn.scopeType, 'organization')
-    assert.equal(persisted.turn.scopeId, '42')
+    for (const row of [persisted.turn, persisted.requests[0]!]) {
+      for (const name of ['scopeId', 'scopeType', 'organizationId']) assert.notProperty(row, name)
+    }
     assert.equal(persisted.requests[0]?.deviceId, deviceContext.deviceId)
-    assert.equal(persisted.requests[0]?.scopeType, 'organization')
-    assert.equal(persisted.requests[0]?.scopeId, '42')
   })
 })

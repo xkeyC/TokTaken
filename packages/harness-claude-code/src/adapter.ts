@@ -1,3 +1,4 @@
+import type { LocalPulse } from '@toktaken/harness-core/hook'
 import { execFile } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { chmod, mkdir, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
@@ -5,35 +6,38 @@ import os from 'node:os'
 import path from 'node:path'
 import { promisify } from 'node:util'
 import {
+  collectSessionBatches,
   evaluatePluginVersionStatus,
   extractPluginVersionFromContent,
-  identifyHookRuntime,
   formatPluginVersionDetail,
   formatShellPluginVersionHeader,
+  identifyHookRuntime,
   normalizeModelIdentifier,
+  orderedMap,
   readIncrementalJsonlLines,
   resolvePackageVersion,
   resolvePluginVersion,
   resolveProjectKey,
+  sessionBatch,
   toValidIsoTimestamp,
-  type CursorStoreLike,
   type HarnessAdapter,
   type HarnessHookContext,
   type HarnessHookOutput,
   type HarnessInstallOptions,
   type HarnessInstallResult,
+  type HarnessSessionBatch,
   type HarnessStatusInfo,
   type HarnessStatusOptions,
+  type HarnessSyncDeps,
   type HarnessSyncOptions,
   type HarnessSyncOutput,
   type HarnessUninstallResult,
   type RealtimeFileCursor,
-  type ReporterLogger,
   type SessionCursor,
-} from '@toktaken/harness-core'
+  type TranscriptAnchor,
+} from '@toktaken/harness-core/hook'
 import {
   REALTIME_MAX_REQUESTS_PER_BATCH,
-  type TelemetryRealtimeIngestInput,
   type TelemetryRealtimeRequestItem,
   type TelemetryTurnIngestInput,
 } from '@toktaken/shared'
@@ -48,6 +52,7 @@ import {
   extractTurnsFromTranscript,
   mapClaudeUsage,
   parseTranscriptFile,
+  readTranscriptWindow,
   type TranscriptLine,
 } from './transcript-parser.js'
 import {
@@ -61,8 +66,6 @@ import {
 const execFileAsync = promisify(execFile)
 const ADAPTER_PLUGIN_VERSION = resolvePackageVersion(import.meta.url)
 const HOOK_TIMEOUT_SECONDS = 15
-/** During offline sync, a transcript untouched for this long is treated as finished. */
-const IDLE_FINALIZE_MS = 10 * 60_000
 
 export interface ClaudeCodeAdapterOptions {
   homeDir?: string
@@ -73,6 +76,7 @@ export interface ClaudeCodeAdapterOptions {
 }
 
 interface ProcessOptions {
+  previous?: TranscriptAnchor
   sessionId: string
   cursorKey: string
   kind: 'main' | 'subagent'
@@ -87,6 +91,8 @@ interface ProcessOptions {
 }
 
 interface ProcessResult {
+  anchorLine?: number
+  pending?: boolean
   turns: TelemetryTurnIngestInput[]
   cursorUpdate?: SessionCursor
   agentTurnLinks: Map<string, string>
@@ -289,7 +295,9 @@ export class ClaudeCodeHarnessAdapter implements HarnessAdapter {
     const stdoutJson: Record<string, unknown> = {}
     try {
       const payload = parseHookStdin(ctx.rawStdin)
-      const sessionId = payload?.session_id?.trim()
+      const sessionId = payload?.transcript_path
+        ? path.basename(payload.transcript_path.trim(), '.jsonl')
+        : payload?.session_id?.trim()
       const transcriptPath = payload?.transcript_path?.trim()
       if (!payload || !sessionId || !transcriptPath || !existsSync(transcriptPath)) {
         ctx.logger.debug('Claude Code hook without readable transcript', { event: ctx.event })
@@ -376,23 +384,79 @@ export class ClaudeCodeHarnessAdapter implements HarnessAdapter {
 
   async collectTurns(
     options: HarnessSyncOptions,
-    deps: { cursorStore: CursorStoreLike; logger: ReporterLogger }
+    deps: HarnessSyncDeps
   ): Promise<HarnessSyncOutput> {
+    return collectSessionBatches(this.streamTurns(options, deps))
+  }
+
+  async *streamTurns(
+    options: HarnessSyncOptions,
+    deps: HarnessSyncDeps
+  ): AsyncGenerator<HarnessSessionBatch> {
     const root = options.dataDir ? path.resolve(options.dataDir) : this.getDefaultProjectsDir()
-    if (!existsSync(root)) return { turns: [], scannedSessions: 0, cursorUpdates: [] }
+    if (!existsSync(root)) return
 
     const now = new Date()
-    const turns: TelemetryTurnIngestInput[] = []
-    const cursorUpdates: SessionCursor[] = []
-    let scannedSessions = 0
-    const getCursor = (key: string): Promise<SessionCursor | null> =>
-      options.includeReported ? Promise.resolve(null) : deps.cursorStore.getSession(this.id, key)
-    const collect = (result: ProcessResult): void => {
-      turns.push(...result.turns)
-      if (result.cursorUpdate) cursorUpdates.push(result.cursorUpdate)
+    const collectFile = async (
+      filePath: string,
+      input: Omit<ProcessOptions, 'cursor' | 'finalize' | 'now'>
+    ): Promise<ProcessResult | undefined> => {
+      const companions = input.agentId ? [filePath.replace(/\.jsonl$/, '.meta.json')] : []
+      const scan = await options.scanState?.inspect(filePath, companions)
+      const saved = scan?.previous?.anchor
+      if (scan?.mode === 'skip' && saved) {
+        // Parent metadata is still needed when only a subagent file changed.
+        return {
+          turns: [],
+          agentTurnLinks: new Map(saved.agentLinks),
+          latestTurnId: undefined,
+          ...(saved.cwd ? { cwd: saved.cwd } : {}),
+          ...(saved.version ? { version: saved.version } : {}),
+        }
+      }
+      const previous = scan?.mode === 'append' ? saved : undefined
+      const window = await readTranscriptWindow(filePath, previous).catch(() => undefined)
+      if (!window?.lines.length) return undefined
+      if (options.scanState) options.scanState.stats.transcriptBytes += window.bytes
+      const cursor = options.includeReported
+        ? null
+        : await (scan?.cursor(input.cursorKey) ??
+            deps.cursorStore.getSession(this.id, input.cursorKey))
+      const role = input.agentId ? await readAgentType(filePath) : undefined
+      const result = this.processLines(window.lines, {
+        ...input,
+        cursor,
+        now,
+        finalize: false,
+        ...(role ? { subagentRole: role } : {}),
+        ...(previous ? { previous } : {}),
+      })
+      if (scan && result.anchorLine !== undefined) {
+        const anchor = window.anchorAt(result.anchorLine)
+        if (anchor) {
+          await scan.stage(
+            [
+              {
+                sessionId: input.cursorKey,
+                cursor,
+                update: result.turns.length ? result.cursorUpdate : undefined,
+              },
+            ],
+            Boolean(result.pending),
+            {
+              ...anchor,
+              agentLinks: [...result.agentTurnLinks],
+              ...(result.cwd ? { cwd: result.cwd } : {}),
+              ...(result.version ? { version: result.version } : {}),
+            }
+          )
+        }
+      }
+      return result
     }
 
     const candidates: Array<{ projectPath: string; sessionId: string; filePath: string }> = []
+    const sourceCounts = new Map<string, number>()
     const projectDirs = await readdir(root, { withFileTypes: true }).catch(() => [])
     for (const projectDir of projectDirs) {
       if (!projectDir.isDirectory()) continue
@@ -402,6 +466,7 @@ export class ClaudeCodeHarnessAdapter implements HarnessAdapter {
         if (!file.isFile() || !file.name.endsWith('.jsonl')) continue
         const sessionId = file.name.slice(0, -'.jsonl'.length)
         if (options.sessionId && sessionId !== options.sessionId) continue
+        sourceCounts.set(sessionId, (sourceCounts.get(sessionId) ?? 0) + 1)
         candidates.push({
           projectPath,
           sessionId,
@@ -415,74 +480,52 @@ export class ClaudeCodeHarnessAdapter implements HarnessAdapter {
       options.onProgress?.({ completed: 0, total: totalCandidates, turnsFound: 0 })
     }
 
-    for (const [idx, candidate] of candidates.entries()) {
-      const { projectPath, sessionId, filePath } = candidate
-      try {
-        const fileStat = await stat(filePath).catch(() => null)
-        if (!fileStat) continue
-        if (options.since && fileStat.mtime < options.since) continue
-
-        scannedSessions += 1
-        const lines = await parseTranscriptFile(filePath)
-        if (lines.length === 0) continue
-        const main = this.processLines(lines, {
-          sessionId,
-          cursorKey: sessionId,
-          kind: 'main',
-          finalize: now.getTime() - fileStat.mtimeMs > IDLE_FINALIZE_MS,
-          cursor: await getCursor(sessionId),
-          now,
-        })
-        collect(main)
-
+    const batches = orderedMap(
+      candidates,
+      options.concurrency,
+      async ({ projectPath, sessionId, filePath }) => {
+        const main = await collectFile(filePath, { sessionId, cursorKey: sessionId, kind: 'main' })
+        const turns = main?.turns ?? []
+        const updates = main?.cursorUpdate ? [main.cursorUpdate] : []
+        // Agent cursors share the parent's session ACK. Keep the family in one batch.
         for (const agent of await listSubagentTranscripts(path.join(projectPath, sessionId))) {
-          const agentStat = await stat(agent.filePath).catch(() => null)
-          if (!agentStat) continue
-          const agentLines = await parseTranscriptFile(agent.filePath)
-          if (agentLines.length === 0) continue
-          const parentTurnId = main.agentTurnLinks.get(agent.agentId)
-          const role = await readAgentType(agent.filePath)
-          const cursorKey = subagentCursorKey(sessionId, agent.agentId)
-          collect(
-            this.processLines(agentLines, {
-              sessionId,
-              cursorKey,
-              kind: 'subagent',
-              agentId: agent.agentId,
-              ...(role ? { subagentRole: role } : {}),
-              ...(parentTurnId ? { parentTurnId } : {}),
-              finalize: now.getTime() - agentStat.mtimeMs > IDLE_FINALIZE_MS,
-              cursor: await getCursor(cursorKey),
-              ...(main.cwd ? { fallbackCwd: main.cwd } : {}),
-              ...(main.version ? { fallbackVersion: main.version } : {}),
-              now,
-            })
-          )
+          const parentTurnId = main?.agentTurnLinks.get(agent.agentId)
+          const child = await collectFile(agent.filePath, {
+            sessionId,
+            cursorKey: subagentCursorKey(sessionId, agent.agentId),
+            kind: 'subagent',
+            agentId: agent.agentId,
+            ...(parentTurnId ? { parentTurnId } : {}),
+            ...(main?.cwd ? { fallbackCwd: main.cwd } : {}),
+            ...(main?.version ? { fallbackVersion: main.version } : {}),
+          })
+          if (!child) continue
+          for (const turn of child.turns) turns.push(turn)
+          if (child.cursorUpdate) updates.push(child.cursorUpdate)
         }
-      } finally {
-        options.onProgress?.({
-          completed: idx + 1,
-          total: totalCandidates,
-          turnsFound: turns.length,
-        })
+        const filtered = options.since
+          ? turns.filter((turn) => Date.parse(turn.endedAt) >= options.since!.getTime())
+          : turns
+        const batch = sessionBatch(options.since, filtered, updates)
+        if (sourceCounts.get(sessionId)! > 1) batch.sharedCursors = true
+        return batch
       }
+    )
+    let completed = 0
+    let turnsFound = 0
+    for await (const batch of batches) {
+      turnsFound += batch.turns.length
+      options.onProgress?.({ completed: ++completed, total: totalCandidates, turnsFound })
+      yield batch
     }
-
-    const filtered = options.since
-      ? turns.filter((turn) => Date.parse(turn.endedAt) >= options.since!.getTime())
-      : turns
-    deps.logger.debug('Collected Claude Code turns during sync', {
-      harness: this.id,
-      scannedSessions,
-      turns: filtered.length,
-    })
-    return { turns: filtered, scannedSessions, cursorUpdates }
   }
 
   private processLines(lines: readonly TranscriptLine[], options: ProcessOptions): ProcessResult {
     const meta = readTranscriptMeta(lines)
-    const cwd = meta.cwd ?? options.fallbackCwd
-    const version = meta.version ?? options.fallbackVersion
+    const ownCwd = options.previous?.cwd ?? meta.cwd
+    const ownVersion = options.previous?.version ?? meta.version
+    const cwd = ownCwd ?? options.fallbackCwd
+    const version = ownVersion ?? options.fallbackVersion
     const projectKey = cwd ? resolveProjectKey(undefined, cwd) : undefined
     const extracted = extractTurnsFromTranscript(lines, {
       sessionId: options.sessionId,
@@ -517,10 +560,16 @@ export class ClaudeCodeHarnessAdapter implements HarnessAdapter {
     return {
       turns: extracted.turns,
       ...(cursorUpdate ? { cursorUpdate } : {}),
-      agentTurnLinks: extracted.agentTurnLinks,
+      agentTurnLinks: new Map([
+        ...(options.previous?.agentLinks ?? []),
+        ...extracted.agentTurnLinks,
+      ]),
+      pending: extracted.pendingTurns > 0,
+      ...(extracted.anchorLine !== undefined ? { anchorLine: extracted.anchorLine } : {}),
       latestTurnId: extracted.latestTurnId,
-      ...(cwd ? { cwd } : {}),
-      ...(version ? { version } : {}),
+      // A subagent can acquire its own metadata after inheriting parent defaults.
+      ...(ownCwd ? { cwd: ownCwd } : {}),
+      ...(ownVersion ? { version: ownVersion } : {}),
     }
   }
 
@@ -547,11 +596,9 @@ export class ClaudeCodeHarnessAdapter implements HarnessAdapter {
 
     const consumeLines = (
       rawLines: readonly string[],
-      cursorKey: string,
-      baseOffset: number,
       strictSession: boolean
     ): void => {
-      for (const [idx, line] of rawLines.entries()) {
+      for (const line of rawLines) {
         try {
           const entry = JSON.parse(line) as ClaudeCodeTranscriptEntry
           if (!resolvedCwd && typeof entry.cwd === 'string' && entry.cwd.trim()) {
@@ -581,11 +628,8 @@ export class ClaudeCodeHarnessAdapter implements HarnessAdapter {
           }
 
           const normalized = normalizeModelIdentifier(entry.message.model ?? 'unknown')
-          const requestId = entry.message.id
-            ? `${sessionId}:${entry.message.id}`
-            : entry.uuid
-              ? `${sessionId}:${entry.uuid}`
-              : `${cursorKey}:offset:${baseOffset}:${idx}`
+          if (!entry.message.id?.trim()) continue
+          const requestId = `${sessionId}:${entry.message.id}`
           const occurredAt =
             toValidIsoTimestamp(entry.timestamp) ?? ctx.now.toISOString()
 
@@ -608,7 +652,7 @@ export class ClaudeCodeHarnessAdapter implements HarnessAdapter {
       }
     }
 
-    consumeLines(mainDelta.lines, sessionId, mainCursor?.byteOffset ?? 0, true)
+    consumeLines(mainDelta.lines, true)
     if (
       !mainCursor ||
       mainDelta.nextByteOffset !== mainCursor.byteOffset ||
@@ -644,7 +688,7 @@ export class ClaudeCodeHarnessAdapter implements HarnessAdapter {
       }
 
       const subDelta = await readIncrementalJsonlLines(subFile.filePath, subCursor)
-      consumeLines(subDelta.lines, subKey, subCursor?.byteOffset ?? 0, false)
+      consumeLines(subDelta.lines, false)
 
       if (!subCursor || subDelta.nextByteOffset !== subCursor.byteOffset) {
         realtimeCursorUpdates.push({
@@ -657,9 +701,10 @@ export class ClaudeCodeHarnessAdapter implements HarnessAdapter {
 
     const projectKey = resolvedCwd ? resolveProjectKey(undefined, resolvedCwd) : undefined
     const allItems = Array.from(itemsById.values())
-    const realtime: TelemetryRealtimeIngestInput[] = []
+    const realtime: LocalPulse[] = []
     for (let i = 0; i < allItems.length; i += REALTIME_MAX_REQUESTS_PER_BATCH) {
       realtime.push({
+        sessionId: sessionId,
         harness: this.id,
         ...(projectKey ? { projectKey } : {}),
         requests: allItems.slice(i, i + REALTIME_MAX_REQUESTS_PER_BATCH),

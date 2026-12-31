@@ -13,6 +13,7 @@ export const controllers = {
   Oauth: () => import('#controllers/oauth_controller'),
   Organizations: () => import('#controllers/organizations_controller'),
   Profile: () => import('#controllers/profile_controller'),
+  Projects: () => import('#controllers/projects_controller'),
   PublicProfiles: () => import('#controllers/public_profiles_controller'),
   TelemetryAnalytics: () => import('#controllers/telemetry_analytics_controller'),
   TelemetryIngest: () => import('#controllers/telemetry_ingest_controller'),

@@ -45,6 +45,9 @@ async function copyRuntime(source: string, destination: string): Promise<void> {
     await mkdir(target, { recursive: true })
     await cp(path.join(root, 'package.json'), path.join(target, 'package.json'))
     await cp(path.join(root, 'dist'), path.join(target, 'dist'), { recursive: true })
+    if (existsSync(path.join(root, 'openclaw.plugin.json'))) {
+      await cp(path.join(root, 'openclaw.plugin.json'), path.join(target, 'openclaw.plugin.json'))
+    }
   }
   // ws is harness-core's only external runtime dependency. Resolve it from core
   // so nested npm installations and hoisted ones both work.

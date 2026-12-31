@@ -403,6 +403,12 @@ importers:
       '@toktaken/harness-core':
         specifier: workspace:*
         version: link:../harness-core
+      '@toktaken/harness-deepseek':
+        specifier: workspace:*
+        version: link:../harness-deepseek
+      '@toktaken/harness-openclaw':
+        specifier: workspace:*
+        version: link:../harness-openclaw
       '@toktaken/harness-opencode':
         specifier: workspace:*
         version: link:../harness-opencode
@@ -451,6 +457,38 @@ importers:
       '@types/ws':
         specifier: ^8.18.2
         version: 8.18.2
+      typescript:
+        specifier: ^6.0.3
+        version: 6.0.3
+
+  packages/harness-deepseek:
+    dependencies:
+      '@toktaken/harness-core':
+        specifier: workspace:*
+        version: link:../harness-core
+      '@toktaken/shared':
+        specifier: workspace:*
+        version: link:../shared
+    devDependencies:
+      '@types/node':
+        specifier: ~26.6.11
+        version: 26.6.12
+      typescript:
+        specifier: ^6.0.3
+        version: 6.0.3
+
+  packages/harness-openclaw:
+    dependencies:
+      '@toktaken/harness-core':
+        specifier: workspace:*
+        version: link:../harness-core
+      '@toktaken/shared':
+        specifier: workspace:*
+        version: link:../shared
+    devDependencies:
+      '@types/node':
+        specifier: ~26.6.11
+        version: 26.6.12
       typescript:
         specifier: ^6.0.3
         version: 6.0.3

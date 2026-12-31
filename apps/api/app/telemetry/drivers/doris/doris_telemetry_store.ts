@@ -30,6 +30,11 @@ import type {
  *   analytical functions and rollups / materialized views. Must preserve zero-duration exclusion
  *   (`duration_ms > 0`), weighted output speed (`outputTokensPerSec`), and optional per-turn
  *   capping (`maxTurnDurationMs`) + breakdown turn durations (`includeTurnDuration`).
+ * - Stream Load must preserve BIGINT duration_ms/ttft_ms and nullable turn duration_source.
+ *   Use the same expression in raw summary, time series, breakdown and rollup builds:
+ *   SUM(CASE WHEN duration_ms > 0 THEN CASE WHEN duration_source IN ('native', 'derived')
+ *     THEN duration_ms ELSE LEAST(duration_ms, ?) END END). Omit LEAST for uncapped reads.
+ *   Legacy NULL falls through to ELSE. Divide by the positive-duration count only.
  */
 export default class DorisTelemetryStore extends TelemetryStoreContract {
   readonly driverName = 'doris' as const
@@ -43,7 +48,8 @@ export default class DorisTelemetryStore extends TelemetryStoreContract {
   }
 
   async ingestTurnBatch(
-    _records: readonly TelemetryTurnIngestRecord[]
+    _records: readonly TelemetryTurnIngestRecord[],
+    _onAccepted?: (accepted: TelemetryTurnIngestRecord[]) => void
   ): Promise<TelemetryTurnBatchIngestResponse> {
     throw new TelemetryDriverNotImplementedException(this.driverName, 'ingestTurnBatch')
   }

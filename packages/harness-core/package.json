@@ -1,6 +1,6 @@
 {
   "name": "@toktaken/harness-core",
-  "version": "0.3.2",
+  "version": "0.4.0",
   "description": "Core telemetry reporting engine for TokTaken harness adapters",
   "type": "module",
   "main": "./dist/index.js",
@@ -12,6 +12,10 @@
     ".": {
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
+    },
+    "./hook": {
+      "types": "./dist/hook.d.ts",
+      "import": "./dist/hook.js"
     }
   },
   "engines": {

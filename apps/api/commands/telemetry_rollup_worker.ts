@@ -1,5 +1,6 @@
 import { BaseCommand, flags } from '@adonisjs/core/ace'
 import type { CommandOptions } from '@adonisjs/core/types/ace'
+import telemetryConfig from '#config/telemetry'
 import { TelemetryStoreContract } from '#telemetry/contracts/telemetry_store_contract'
 
 export default class TelemetryRollupWorker extends BaseCommand {
@@ -42,6 +43,13 @@ export default class TelemetryRollupWorker extends BaseCommand {
     const batchSize = Math.max(1, Math.trunc(this.batchSize ?? 100))
     const intervalMs = Math.max(250, Math.trunc(this.intervalMs ?? 5000))
     const bypassQuietPeriod = this.bypassDebounce ?? Boolean(this.once)
+    const workerMode = telemetryConfig.rollupWorker?.mode ?? 'disabled'
+
+    if (!this.once && workerMode !== 'external') {
+      throw new Error(
+        `Continuous rollup worker requires TELEMETRY_ROLLUP_WORKER_MODE=external (current mode: ${workerMode}). Use --once for an explicit one-time drain.`
+      )
+    }
 
     if (this.once) {
       let totalBuckets = 0
@@ -79,8 +87,20 @@ export default class TelemetryRollupWorker extends BaseCommand {
     this.app.terminating(requestStop)
 
     this.logger.info(
-      `[telemetry:rollup-worker] Started continuous loop (batchSize=${batchSize}, intervalMs=${intervalMs}, bypassDebounce=${bypassQuietPeriod}).`
+      `[telemetry:rollup-worker] event=started mode=${workerMode} batchSize=${batchSize} intervalMs=${intervalMs} bypassDebounce=${bypassQuietPeriod}`
     )
+
+    let heartbeatStartedAt = Date.now()
+    let processedSinceHeartbeat = 0
+    const logHeartbeat = (idle: boolean) => {
+      const now = Date.now()
+      if (now - heartbeatStartedAt < 60_000) return
+      this.logger.info(
+        `[telemetry:rollup-worker] event=heartbeat idle=${idle} processedBuckets=${processedSinceHeartbeat} uptimeWindowMs=${now - heartbeatStartedAt}`
+      )
+      heartbeatStartedAt = now
+      processedSinceHeartbeat = 0
+    }
 
     try {
       while (!stopping && !this.app.isTerminating) {
@@ -91,15 +111,18 @@ export default class TelemetryRollupWorker extends BaseCommand {
           })
 
           if (result.processedBuckets > 0) {
+            processedSinceHeartbeat += result.processedBuckets
             this.logger.info(
-              `[telemetry:rollup-worker] Flushed ${result.processedBuckets} dirty hour bucket(s) across ${result.processedUsers} user(s).`
+              `[telemetry:rollup-worker] event=drained processedBuckets=${result.processedBuckets} processedUsers=${result.processedUsers}`
             )
+            logHeartbeat(false)
             // Immediately check for more queued buckets before sleeping
             continue
           }
+          logHeartbeat(true)
         } catch (error) {
           const message = error instanceof Error ? error.message : String(error)
-          this.logger.error(`[telemetry:rollup-worker] Tick failed: ${message}`)
+          this.logger.error(`[telemetry:rollup-worker] event=error message=${message}`)
         }
 
         if (stopping || this.app.isTerminating) {

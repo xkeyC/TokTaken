@@ -10,7 +10,7 @@ function sortRankingItems(items: OverviewRankingItem[]): OverviewRankingItem[] {
   return items.sort((a, b) => {
     if (b.totalTokens !== a.totalTokens) return b.totalTokens - a.totalTokens
     if (b.estimatedCostUsd !== a.estimatedCostUsd) return b.estimatedCostUsd - a.estimatedCostUsd
-    return a.label.localeCompare(b.label)
+    return a.label.localeCompare(b.label) || a.key.localeCompare(b.key)
   })
 }
 

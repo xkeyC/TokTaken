@@ -1,12 +1,17 @@
 import { type AccessToken, DbAccessTokensProvider } from '@adonisjs/auth/access_tokens'
 import { hasMany } from '@adonisjs/lucid/orm'
 import type { HasMany } from '@adonisjs/lucid/types/relations'
+import RotatingRememberMeTokensProvider from '#auth/session/rotating_remember_me_tokens_provider'
 import { UserSchema } from '#database/schema'
 import OrganizationMember from '#models/organization_member'
 import UserIdentity from '#models/user_identity'
+import env from '#start/env'
 
 export default class User extends UserSchema {
   static accessTokens = DbAccessTokensProvider.forModel(User)
+  static rememberMeTokens = RotatingRememberMeTokensProvider.forModel(User, {
+    graceSeconds: env.get('REMEMBER_ME_ROTATION_GRACE_SECONDS') ?? 30,
+  })
   declare currentAccessToken?: AccessToken
 
   @hasMany(() => UserIdentity)

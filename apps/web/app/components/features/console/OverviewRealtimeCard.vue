@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import type { OverviewRealtimeResponse } from '@toktaken/shared'
+import type { OverviewRealtimeResponse, WireId } from '@toktaken/shared'
 import type { MetricTabItem } from '~/components/common/MetricTabsCard.vue'
 import type { RealtimeMetric } from '~/lib/overview-charts'
 import { computed, ref } from 'vue'
@@ -18,7 +18,10 @@ const props = defineProps<{
   isError: boolean
 }>()
 
-const emit = defineEmits<{ retry: [] }>()
+const emit = defineEmits<{
+  retry: []
+  editProject: [projectId: WireId]
+}>()
 
 const activeTab = ref<RealtimeMetric>('tokens')
 
@@ -81,8 +84,10 @@ const tabs = computed<MetricTabItem[]>(() => {
       <OverviewRealtimeRankingTable
         class="mt-3"
         :rankings="realtime.rankings"
+        :project-names="scope === 'personal' ? realtime.projectNames : undefined"
         :metric="activeTab"
         :scope="scope"
+        @edit-project="emit('editProject', $event)"
       />
     </div>
   </MetricTabsCard>

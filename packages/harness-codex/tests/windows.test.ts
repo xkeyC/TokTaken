@@ -1,12 +1,52 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { existsSync } from 'node:fs'
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { it } from 'node:test'
 import { CODEX_HOOK_EVENTS, createCodexAdapter } from '../src/index.js'
+import { findWindowsCodex } from '../src/windows-codex.js'
 import { windowsHookCommand } from '../src/windows-runner.js'
+
+it('prefers codex.exe on PATH and only queries the desktop package when missing', async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'toktaken 路径 with spaces-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const resources = path.join(root, 'app', 'resources')
+  await mkdir(resources, { recursive: true })
+  const desktop = path.join(resources, 'codex.exe')
+  await writeFile(desktop, '')
+  const standalone = path.join(root, 'codex.exe')
+  await writeFile(standalone, '')
+  const search = `;${path.join(root, 'missing')};"${root}"`
+  assert.equal(
+    await findWindowsCodex(search, async () => assert.fail('Unexpected AppX query')),
+    standalone
+  )
+  await rm(standalone)
+  assert.equal(await findWindowsCodex(search, async () => root), desktop)
+  await rm(desktop)
+  assert.equal(await findWindowsCodex(search, async () => root), null)
+})
+
+it('falls back to manual review when desktop discovery fails or returns a relative path', async () => {
+  assert.equal(
+    await findWindowsCodex('', async () => {
+      throw new Error('Access denied')
+    }),
+    null
+  )
+  assert.equal(await findWindowsCodex('', async () => ''), null)
+  assert.equal(await findWindowsCodex('', async () => 'relative'), null)
+})
+
+it('keeps explicit binary overrides and opt-outs independent of Windows discovery', async () => {
+  for (const binaryName of [null, 'custom-codex.exe']) {
+    const adapter = createCodexAdapter({ platform: 'win32', binaryName })
+    assert.equal(await adapter.resolveBinary(), binaryName)
+  }
+  assert.equal(await createCodexAdapter({ platform: 'linux' }).resolveBinary(), 'codex')
+})
 
 it('quotes Windows paths as PowerShell literals and invokes Node explicitly', () => {
   assert.equal(

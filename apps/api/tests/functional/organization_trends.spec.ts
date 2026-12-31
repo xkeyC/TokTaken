@@ -1,3 +1,4 @@
+import { wire } from '#tests/helpers/wire'
 import { randomUUID } from 'node:crypto'
 import app from '@adonisjs/core/services/app'
 import db from '@adonisjs/lucid/services/db'
@@ -184,16 +185,17 @@ test.group('GET /api/v1/analytics/trends/organizations/:id (PostgreSQL functiona
       .json({
         turns: [
           {
-            sessionId: `sess-tr-a-${suffix}`,
-            turnId: 'turn-a-35d-outlier',
+            identityVersion: 2 as const,
+            sessionId: wire(`sess-tr-a-${suffix}`),
+            turnId: wire('turn-a-35d-outlier'),
             harness: 'claude-code',
-            projectKey: 'toktaken-core',
+            projectId: wire('toktaken-core'),
             startedAt: new Date(Date.parse(day35AgoAt) - 3_600_000).toISOString(),
             endedAt: day35AgoAt,
             durationMs: 3_600_000,
             requests: [
               {
-                requestId: 'req-a-35d',
+                requestId: wire('req-a-35d'),
                 provider: 'anthropic',
                 model: 'claude-opus-4-6',
                 type: 'main',
@@ -210,16 +212,17 @@ test.group('GET /api/v1/analytics/trends/organizations/:id (PostgreSQL functiona
             ],
           },
           {
-            sessionId: `sess-tr-a-${suffix}`,
-            turnId: 'turn-a-3d',
+            identityVersion: 2 as const,
+            sessionId: wire(`sess-tr-a-${suffix}`),
+            turnId: wire('turn-a-3d'),
             harness: 'claude-code',
-            projectKey: 'toktaken-core',
+            projectId: wire('toktaken-core'),
             startedAt: new Date(Date.parse(day3AgoAt) - 60_000).toISOString(),
             endedAt: day3AgoAt,
             durationMs: 60_000,
             requests: [
               {
-                requestId: 'req-a-3d',
+                requestId: wire('req-a-3d'),
                 provider: 'anthropic',
                 model: 'claude-sonnet-4-6',
                 type: 'main',
@@ -236,16 +239,17 @@ test.group('GET /api/v1/analytics/trends/organizations/:id (PostgreSQL functiona
             ],
           },
           {
-            sessionId: `sess-tr-a-${suffix}`,
-            turnId: 'turn-a-today',
+            identityVersion: 2 as const,
+            sessionId: wire(`sess-tr-a-${suffix}`),
+            turnId: wire('turn-a-today'),
             harness: 'codex',
-            projectKey: 'toktaken-core',
+            projectId: wire('toktaken-core'),
             startedAt: new Date(Date.parse(todayAt) - 120_000).toISOString(),
             endedAt: todayAt,
             durationMs: 120_000,
             requests: [
               {
-                requestId: 'req-a-today',
+                requestId: wire('req-a-today'),
                 provider: 'openai',
                 model: 'gpt-5',
                 type: 'main',
@@ -270,16 +274,17 @@ test.group('GET /api/v1/analytics/trends/organizations/:id (PostgreSQL functiona
       .post('/api/v1/ingest/turns')
       .header('Authorization', `Bearer ${deviceBKey}`)
       .json({
-        sessionId: `sess-tr-b-${suffix}`,
-        turnId: 'turn-b-3d-zerodur',
+        identityVersion: 2 as const,
+        sessionId: wire(`sess-tr-b-${suffix}`),
+        turnId: wire('turn-b-3d-zerodur'),
         harness: 'antigravity',
-        projectKey: 'toktaken-web',
+        projectId: wire('toktaken-web'),
         startedAt: day3AgoAt,
         endedAt: day3AgoAt,
         durationMs: 0,
         requests: [
           {
-            requestId: 'req-b-3d',
+            requestId: wire('req-b-3d'),
             provider: 'anthropic',
             model: 'claude-sonnet-4-6',
             type: 'main',
@@ -300,16 +305,17 @@ test.group('GET /api/v1/analytics/trends/organizations/:id (PostgreSQL functiona
       .post('/api/v1/ingest/turns')
       .header('Authorization', `Bearer ${deviceCKey}`)
       .json({
-        sessionId: `sess-tr-c-${suffix}`,
-        turnId: 'turn-c-outsider',
+        identityVersion: 2 as const,
+        sessionId: wire(`sess-tr-c-${suffix}`),
+        turnId: wire('turn-c-outsider'),
         harness: 'cursor',
-        projectKey: 'external-proj',
+        projectId: wire('external-proj'),
         startedAt: todayAt,
         endedAt: todayAt,
         durationMs: 50_000,
         requests: [
           {
-            requestId: 'req-c-today',
+            requestId: wire('req-c-today'),
             provider: 'openai',
             model: 'gpt-5-pro',
             type: 'main',

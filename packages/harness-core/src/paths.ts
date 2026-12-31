@@ -1,3 +1,5 @@
+import { existsSync } from 'node:fs'
+import { pathToFileURL } from 'node:url'
 import crypto from 'node:crypto'
 import os from 'node:os'
 import path from 'node:path'
@@ -20,7 +22,8 @@ export function resolveRelaySocketPath(
   stateDir: string,
   platform: NodeJS.Platform = process.platform
 ): string {
-  const normalizedStateDir = path.resolve(stateDir)
+  const paths = platform === 'win32' ? path.win32 : path.posix
+  const normalizedStateDir = paths.resolve(stateDir)
   const hash = crypto
     .createHash('sha256')
     .update(normalizedStateDir)
@@ -31,9 +34,10 @@ export function resolveRelaySocketPath(
     return `\\\\.\\pipe\\toktaken-relay-${hash}`
   }
 
-  const candidatePath = path.join(normalizedStateDir, 'relay.sock')
+  const candidatePath = paths.join(normalizedStateDir, 'relay.sock')
   if (Buffer.byteLength(candidatePath, 'utf8') > 90) {
-    const tmpCandidate = path.join(os.tmpdir(), `tt-relay-${hash}.sock`)
+    const tmpDir = process.platform === 'win32' ? '/tmp' : os.tmpdir()
+    const tmpCandidate = paths.join(tmpDir, `tt-relay-${hash}.sock`)
     if (Buffer.byteLength(tmpCandidate, 'utf8') > 100) {
       return `/tmp/tt-relay-${hash}.sock`
     }
@@ -62,16 +66,34 @@ export function resolveReporterPaths(options: PathOptions = {}): ReporterPaths {
         'toktaken'
       )
 
+  // V2 deliberately starts with empty mutable state. Keeping the previous root untouched
+  // prevents old cursors, queues, retry files and dead letters from being replayed.
+  const stateDir = path.join(stateRoot, 'v2')
   return {
     configDir: configRoot,
     configFile: path.join(configRoot, 'config.json'),
-    stateDir: stateRoot,
-    spoolDir: path.join(stateRoot, 'spool'),
-    deadLetterDir: path.join(stateRoot, 'dead-letter'),
-    cursorDir: path.join(stateRoot, 'cursors'),
-    realtimeCursorDir: path.join(stateRoot, 'realtime-cursors'),
-    relaySocketPath: resolveRelaySocketPath(stateRoot, platform),
-    logDir: path.join(stateRoot, 'logs'),
-    logFile: path.join(stateRoot, 'logs', 'reporter.log'),
+    stateDir,
+    spoolDir: path.join(stateDir, 'spool'),
+    deadLetterDir: path.join(stateDir, 'dead-letter'),
+    cursorDir: path.join(stateDir, 'cursors'),
+    scanStateDir: path.join(stateDir, 'scan-state'),
+    realtimeCursorDir: path.join(stateDir, 'realtime-cursors'),
+    relaySocketPath: resolveRelaySocketPath(stateDir, platform),
+    logDir: path.join(stateDir, 'logs'),
+    logFile: path.join(stateDir, 'logs', 'reporter.log'),
   }
+}
+
+/** Supply a stable local upstream/account ID, independent of credentials and URLs. */
+export function resolveMaskKeyPath(upstreamId: string, options: PathOptions = {}): string {
+  if (!/^[a-zA-Z0-9_-]+$/.test(upstreamId) || /^(con|prn|aux|nul|com\d|lpt\d)$/i.test(upstreamId)) {
+    throw new Error('Invalid local upstream ID')
+  }
+  return path.join(resolveReporterPaths(options).configDir, 'privacy', upstreamId, 'mask.key')
+}
+
+/** Prefer the copied npx runtime, whose imports survive eviction of the npm cache. */
+export function resolvePluginCoreUrl(cliEntryPath: string): string {
+  const sibling = path.resolve(path.dirname(cliEntryPath), '../../harness-core/dist/hook.js')
+  return existsSync(sibling) ? pathToFileURL(sibling).href : new URL('./hook.js', import.meta.url).href
 }

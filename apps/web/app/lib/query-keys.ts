@@ -5,7 +5,9 @@ import type {
   OverviewQueryParams,
   OverviewRankingsQueryParams,
   OverviewTrendQueryParams,
+  PersonalAnalyticsQueryParams,
   PersonalModelsToolsQueryParams,
+  PersonalProjectQueryParams,
   PublicLeaderboardQueryParams,
   PublicProfileQueryParams,
   TelemetrySummaryQuery,
@@ -28,9 +30,14 @@ export const queryKeys = {
       [...queryKeys.analytics.all, 'trend', 'personal', params] as const,
     organizationTrend: (organizationId: number, params: OverviewTrendQueryParams) =>
       [...queryKeys.analytics.all, 'trend', 'organization', organizationId, params] as const,
-    personalRealtime: () => [...queryKeys.analytics.all, 'realtime', 'personal'] as const,
+    personalRealtime: (userId?: number | null) =>
+      userId !== undefined && userId !== null
+        ? ([...queryKeys.analytics.all, 'realtime', 'personal', userId] as const)
+        : ([...queryKeys.analytics.all, 'realtime', 'personal'] as const),
     organizationRealtime: (organizationId: number) =>
       [...queryKeys.analytics.all, 'realtime', 'organization', organizationId] as const,
+    personalDashboard: (userId: number, params: PersonalAnalyticsQueryParams) =>
+      [...queryKeys.analytics.all, 'dashboard', 'personal', userId, params] as const,
     personalRankings: (params: OverviewRankingsQueryParams) =>
       [...queryKeys.analytics.all, 'rankings', 'personal', params] as const,
     organizationRankings: (organizationId: number, params: OverviewRankingsQueryParams) =>
@@ -45,6 +52,12 @@ export const queryKeys = {
       [...queryKeys.analytics.all, 'heatmap', 'organization', organizationId, params] as const,
     personalModelsTools: (params: PersonalModelsToolsQueryParams) =>
       [...queryKeys.analytics.all, 'models-tools', 'personal', params] as const,
+  },
+  projects: {
+    all: ['projects'] as const,
+    personal: (userId: number) => [...queryKeys.projects.all, 'personal', userId] as const,
+    directory: (userId: number, params: PersonalProjectQueryParams) =>
+      [...queryKeys.projects.personal(userId), 'directory', params] as const,
   },
   auth: {
     all: ['auth'] as const,

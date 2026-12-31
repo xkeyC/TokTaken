@@ -1,0 +1,13 @@
+.git
+.github
+.vscode
+node_modules
+**/node_modules
+**/.nuxt
+**/.output
+**/dist
+**/build
+docs
+*.log
+.env
+.env.*

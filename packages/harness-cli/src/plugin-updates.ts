@@ -28,6 +28,10 @@ const HARNESS_ACTIVATION_HINTS: Readonly<Record<string, { zh: string; en: string
     zh: '运行 `opencode reload`（或重启 OpenCode）使插件在当前会话生效',
     en: 'Run `opencode reload` (or restart OpenCode) to activate in running sessions',
   },
+  openclaw: {
+    zh: '重启 OpenClaw Gateway（或运行 `openclaw plugins reload toktaken-telemetry`）以启用实时采集',
+    en: 'Restart OpenClaw Gateway (or run `openclaw plugins reload toktaken-telemetry`) to activate live collection',
+  },
   pi: {
     zh: '在运行中的 Pi 会话里执行 `/reload` 即可立即加载',
     en: 'Run `/reload` in active Pi sessions to load immediately',
@@ -121,7 +125,7 @@ export async function collectHarnessStatuses(
 ): Promise<HarnessStatusInfo[]> {
   const expectedPluginVersion = options.expectedPluginVersion ?? CLI_VERSION
   return Promise.all(
-    registry.list().map((adapter) =>
+    registry.listPlugins().map((adapter) =>
       adapter.getStatus({
         expectedPluginVersion,
         ...(options.targetDir ? { targetDir: options.targetDir } : {}),

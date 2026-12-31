@@ -1,3 +1,4 @@
+import { transformPulseToV2, transformTurnToV2 } from '@toktaken/harness-core'
 import assert from 'node:assert/strict'
 import { execFileSync, execSync } from 'node:child_process'
 import { existsSync } from 'node:fs'
@@ -115,8 +116,9 @@ describe('Antigravity transcript parser', () => {
     assert.equal(turn1.requests[1]?.durationMs, 0)
     assert.equal(turn1.requests[1]?.usage.cacheReadTokens, 11688)
     // Historical transcript without SQLite completed_at or real-time Stop hook timestamp
-    // must NOT guess across turns into Turn 2's USER_INPUT; durationMs stays 0.
-    assert.equal(turn1.durationMs, 0)
+    // must NOT guess across turns into Turn 2's USER_INPUT; preserve the first request estimate only.
+    assert.equal(turn1.durationMs, 8000)
+    assert.equal(turn1.durationSource, 'estimated')
     assert.equal(turn1.endedAt, '2026-12-25T04:19:25.000Z')
 
     const turn2 = extracted.turns[1]!
@@ -124,7 +126,7 @@ describe('Antigravity transcript parser', () => {
     assert.equal(turn2.status, 'cancelled')
     assert.equal(turn2.requests.length, 1)
     assert.equal(turn2.requests[0]?.reasoningEffort, 'xhigh')
-    assert.equal(turn2.durationMs, 0)
+    assert.equal(turn2.durationMs, 15_000)
 
     // Incremental extraction after step 4 only returns turn 2.
     const incremental = extractTurnsFromSteps(steps, {
@@ -150,10 +152,10 @@ describe('Antigravity transcript parser', () => {
     assert.equal(continuation.turns[0]?.requests[0]?.requestId, 'conv-123:step:4')
   })
 
-  it('uses SQLite completed_at for exact historical turn duration and Stop hook now for real-time latest turn', () => {
+  it('uses SQLite completed_at for historical segments and Stop hook now for real-time latest turn', () => {
     const steps = parseTranscriptContent(SAMPLE_TRANSCRIPT)
 
-    // 1. Historical backfill WITH SQLite completed_at on Turn 1's last step -> exact duration
+    // 1. Historical backfill WITH SQLite completed_at on Turn 1's last step -> keep both requests
     const sqliteEnrichments = new Map([
       [
         4,
@@ -172,11 +174,11 @@ describe('Antigravity transcript parser', () => {
       harness: 'antigravity-cli',
       sqliteEnrichments,
     })
-    assert.equal(withSqlite.turns[0]?.durationMs, 20_000) // 04:19:12 -> 04:19:32
+    assert.equal(withSqlite.turns[0]?.durationMs, 15_000) // 8s estimate + 7s measured
     assert.equal(withSqlite.turns[0]?.endedAt, '2026-12-25T04:19:32.000Z')
     assert.equal(withSqlite.turns[0]?.requests[1]?.durationMs, 7000)
-    // Turn 2 has no SQLite completed_at and no Stop hook timestamp -> durationMs = 0
-    assert.equal(withSqlite.turns[1]?.durationMs, 0)
+    // Turn 2 has no SQLite completed_at and no Stop hook timestamp -> first request estimate
+    assert.equal(withSqlite.turns[1]?.durationMs, 15_000)
 
     // 2. Real-time Stop hook (latestEndedAtIso) applies ONLY to the latest turn within sane window
     const singleTurnSteps = steps.slice(0, 4) // Turn 1 ends at 04:19:25
@@ -185,17 +187,17 @@ describe('Antigravity transcript parser', () => {
       harness: 'antigravity-cli',
       latestEndedAtIso: '2026-12-25T04:19:37.000Z',
     })
-    assert.equal(realtime.turns[0]?.durationMs, 25_000) // 04:19:12 -> 04:19:37
+    assert.equal(realtime.turns[0]?.durationMs, 20_000) // 8s + 12s
     assert.equal(realtime.turns[0]?.endedAt, '2026-12-25T04:19:37.000Z')
     assert.equal(realtime.turns[0]?.requests[1]?.durationMs, 12_000) // 04:19:25 -> 04:19:37
 
-    // 3. Stale Stop hook timestamp (> 30m after last step) is ignored -> durationMs = 0
+    // 3. Stale Stop hook timestamp (> 30m after last step) is ignored
     const staleRealtime = extractTurnsFromSteps(singleTurnSteps, {
       conversationId: 'conv-stale',
       harness: 'antigravity-cli',
       latestEndedAtIso: '2026-12-25T06:00:00.000Z',
     })
-    assert.equal(staleRealtime.turns[0]?.durationMs, 0)
+    assert.equal(staleRealtime.turns[0]?.durationMs, 8000)
     assert.equal(staleRealtime.turns[0]?.endedAt, '2026-12-25T04:19:25.000Z')
   })
 })
@@ -499,6 +501,19 @@ describe('AntigravityHarnessAdapter install & hook flow', () => {
       assert.deepEqual(stopRun.stdoutJson, { decision: 'allow' })
       assert.equal(stopRun.turns.length, 1)
       assert.equal(stopRun.turns[0]?.requests.length, 2)
+      const mask = Buffer.alloc(32)
+      const wireRequests = stopRun.turns.flatMap((turn) => {
+        const result = transformTurnToV2(turn, mask)
+        assert.ok(result.ok)
+        return result.payload.requests.map((r) => r.requestId)
+      })
+      const live = [pulse1, pulse2].flatMap((p) => {
+        const wire = transformPulseToV2(p.realtime![0]!, mask)
+        assert.ok(wire)
+        return wire.requests.map((r) => r.requestId)
+      })
+      assert.deepEqual(live.sort(), wireRequests.sort())
+
     } finally {
       await rm(tmpHome, { recursive: true, force: true })
     }
@@ -610,4 +625,77 @@ it('upgrades Windows hooks to Node and forwards both events and stdin through sp
     },
     { timeout: 3000 }
   )
+})
+
+it('uses SQLite tool intervals without treating the planner envelope or ask_question as execution', () => {
+  const iso = (sec: number) => new Date(Date.UTC(2026, 1, 1) + sec * 1000).toISOString()
+  const steps = [
+    { step_index: 0, type: 'USER_INPUT', created_at: iso(0) },
+    {
+      step_index: 1,
+      type: 'PLANNER_RESPONSE',
+      created_at: iso(0),
+      input_tokens: 5,
+      tool_calls: [{ name: 'ask_question' }, { name: 'run_command' }],
+    },
+    { step_index: 2, type: 'GENERIC', created_at: iso(180) },
+    { step_index: 3, type: 'GENERIC', created_at: iso(180) },
+    { step_index: 4, type: 'PLANNER_RESPONSE', created_at: iso(7380), output_tokens: 2 },
+  ]
+  const sqliteEnrichments = new Map(
+    [
+      [1, 0, 7380],
+      [2, 180, 7380],
+      [3, 180, 2580],
+      [4, 7380, 7500],
+    ].map(([index, start, end]) => [
+      index!,
+      { stepIndex: index!, startedAtIso: iso(start!), completedAtIso: iso(end!) },
+    ])
+  )
+  const [turn] = extractTurnsFromSteps(steps, {
+    conversationId: 'ask',
+    harness: 'antigravity-cli',
+    sqliteEnrichments,
+  }).turns
+  assert.equal(turn?.durationMs, 2700000)
+  assert.equal(turn?.durationSource, 'derived')
+  assert.equal(turn?.requests[0]?.durationMs, 180000)
+  assert.equal(turn?.endedAt, iso(7500))
+})
+
+it('preserves first-token evidence when a missing question dispatch makes completion ambiguous', () => {
+  const start = '2026-05-01T00:00:00Z'
+  const end = '2026-05-01T02:00:00Z'
+  const steps = [
+    { step_index: 0, type: 'USER_INPUT', created_at: start },
+    {
+      step_index: 1,
+      type: 'PLANNER_RESPONSE',
+      created_at: start,
+      input_tokens: 5,
+      tool_calls: [{ name: 'ask_question' }],
+    },
+    { step_index: 2, type: 'PLANNER_RESPONSE', created_at: end, output_tokens: 2 },
+  ]
+  const sqliteEnrichments = new Map([
+    [
+      1,
+      {
+        stepIndex: 1,
+        startedAtIso: start,
+        completedAtIso: end,
+        ttftMs: 360_000,
+      },
+    ],
+  ])
+  const [turn] = extractTurnsFromSteps(steps, {
+    conversationId: 'ask',
+    harness: 'antigravity-cli',
+    sqliteEnrichments,
+  }).turns
+  assert.equal(turn?.durationMs, 360_000)
+  assert.equal(turn?.durationSource, 'estimated')
+  assert.equal(turn?.requests[0]?.durationMs, 0)
+  assert.equal(turn?.requests[0]?.ttftMs, 360_000)
 })

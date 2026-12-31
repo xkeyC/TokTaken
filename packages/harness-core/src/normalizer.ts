@@ -1,11 +1,19 @@
-import { createHash } from 'node:crypto'
 import { existsSync, readFileSync } from 'node:fs'
 import path from 'node:path'
+import {
+  isAllowedTelemetryTag,
+  TELEMETRY_IDENTITY_TAG_DOMAINS,
+  isTelemetryTiming,
+} from '@toktaken/shared'
 import type {
   CacheWriteTier,
   TelemetryRequestInput,
   TelemetryTurnIngestInput,
 } from '@toktaken/shared'
+import { canonicalProjectKey, normalizeProjectKey } from './project-mask.js'
+
+// Used only for the sync dry-run estimate of requests beyond the previous limit.
+export const LEGACY_TURN_REQUEST_LIMIT = 500
 
 const EFFORT_SUFFIXES = new Set(['none', 'low', 'medium', 'high', 'xhigh', 'max'])
 
@@ -123,7 +131,10 @@ function normalizeProviderAlias(prefix: string): string {
  * Resolves a human-friendly, stable projectKey from a workspace path or cwd.
  * Prefers the git repository root folder name (or origin repo slug) and falls back to directory basename.
  */
-export function resolveProjectKey(workspacePaths?: readonly string[], cwd?: string): string | undefined {
+export function resolveProjectKey(
+  workspacePaths?: readonly string[],
+  cwd?: string
+): string | undefined {
   const candidates = [...(workspacePaths ?? []), ...(cwd ? [cwd] : [])]
     .map((entry) => normalizeFsPath(entry))
     .filter((entry): entry is string => Boolean(entry))
@@ -131,28 +142,22 @@ export function resolveProjectKey(workspacePaths?: readonly string[], cwd?: stri
   for (const candidate of candidates) {
     const gitRoot = findGitRoot(candidate)
     if (gitRoot) {
-      const remoteRepo = readGitOriginRepoSlug(gitRoot)
-      if (remoteRepo) {
-        return truncateString(remoteRepo, 128)
-      }
-      const rootName = path.basename(gitRoot)
-      if (rootName && rootName !== '/' && rootName !== '.') {
-        return truncateString(rootName, 128)
-      }
+      const key = canonicalProjectKey(readGitOrigin(gitRoot), path.basename(gitRoot))
+      if (key) return key
     }
   }
 
   for (const candidate of candidates) {
     const base = path.basename(candidate)
     if (base && base !== '/' && base !== '.' && base !== 'tmp') {
-      return truncateString(base, 128)
+      return canonicalProjectKey(null, null, base) ?? undefined
     }
   }
 
   const first = candidates[0]
   if (!first) return undefined
   const fallback = path.basename(first)
-  return fallback && fallback !== '/' ? truncateString(fallback, 128) : undefined
+  return canonicalProjectKey(null, null, fallback) ?? undefined
 }
 
 function normalizeFsPath(raw: string | undefined): string | null {
@@ -182,7 +187,7 @@ function findGitRoot(startDir: string): string | null {
   return null
 }
 
-function readGitOriginRepoSlug(gitRoot: string): string | null {
+function readGitOrigin(gitRoot: string): string | null {
   try {
     const gitMarker = path.join(gitRoot, '.git')
     let gitDir = gitMarker
@@ -197,6 +202,8 @@ function readGitOriginRepoSlug(gitRoot: string): string | null {
         // `.git` is a directory, not a file.
       }
     }
+    const common = path.join(gitDir, 'commondir')
+    if (existsSync(common)) gitDir = path.resolve(gitDir, readFileSync(common, 'utf8').trim())
     const configPath = path.join(gitDir, 'config')
     if (!existsSync(configPath)) return null
     const raw = readFileSync(configPath, 'utf8')
@@ -205,21 +212,26 @@ function readGitOriginRepoSlug(gitRoot: string): string | null {
     const remoteUrl = urlMatch?.[1]?.trim()
     if (!remoteUrl) return null
 
-    const normalized = remoteUrl.replace(/\.git$/i, '').replace(/\/+$/, '')
-    const sshMatch = /^[^@]+@[^:]+:(.+)$/.exec(normalized)
-    if (sshMatch?.[1]) {
-      return sshMatch[1].replace(/^\/+/, '')
-    }
-    try {
-      const parsed = new URL(normalized)
-      const slug = parsed.pathname.replace(/^\/+/, '')
-      return slug || null
-    } catch {
-      return null
-    }
+    return remoteUrl
   } catch {
     return null
   }
+}
+
+function description(value: string | undefined, maxLength: number): string {
+  return truncateString(value?.replaceAll('\0', '').trim() ?? '', maxLength)
+}
+
+function normalizeIdentifier(value: string | undefined): string {
+  if (typeof value !== 'string') return ''
+  return value.includes('\0') ? value : value.trim()
+}
+
+export function sanitizedTurnIdentity(input: TelemetryTurnIngestInput) {
+  const sessionId = normalizeIdentifier(input.sessionId) || 'unknown-session'
+  const turnId = normalizeIdentifier(input.turnId) || `${sessionId}:turn`
+  const harness = description(input.harness, 64) || 'unknown'
+  return { sessionId, turnId, harness }
 }
 
 /**
@@ -228,29 +240,29 @@ function readGitOriginRepoSlug(gitRoot: string): string | null {
  * valid ISO-8601 timestamps, field length bounds, deduplicated requestIds).
  */
 export function sanitizeTurnPayload(input: TelemetryTurnIngestInput): TelemetryTurnIngestInput {
-  const sessionId = boundIdentifier(input.sessionId.trim() || 'unknown-session', 128)
-  const turnId = boundIdentifier(input.turnId.trim() || `${sessionId}:turn`, 128)
-  const harness = truncateString(input.harness.trim() || 'unknown', 64)
-
+  const { sessionId, turnId, harness } = sanitizedTurnIdentity(input)
+  const harnessVersion = description(input.harnessVersion, 64)
+  const projectKey = normalizeProjectKey(input.projectKey)
   const endedAt = toValidIsoTimestamp(input.endedAt) ?? new Date().toISOString()
   const startedAt = input.startedAt ? toValidIsoTimestamp(input.startedAt) : undefined
-  const durationMs = toNonNegativeInt(input.durationMs)
+  const durationMs = normalizedTiming(input.durationMs) ?? 0
 
   const seenRequestIds = new Set<string>()
   const requests: TelemetryRequestInput[] = []
 
-  for (const [index, rawReq] of input.requests.slice(0, 500).entries()) {
-    const sequence = rawReq.sequence !== undefined ? toNonNegativeInt(rawReq.sequence) : index
-    const baseRequestId = rawReq.requestId?.trim()
-      ? boundIdentifier(rawReq.requestId.trim(), 128)
-      : boundIdentifier(`${turnId}:${sequence}`, 128)
+  for (const [index, rawReq] of input.requests.entries()) {
+    const sequence =
+      rawReq.sequence !== undefined && rawReq.sequence <= 2_147_483_647
+        ? toNonNegativeInt(rawReq.sequence)
+        : index
+    const rawRequestId = normalizeIdentifier(rawReq.requestId)
+    const baseRequestId = rawRequestId ? rawRequestId : `${turnId}:${sequence}`
     let requestId = baseRequestId
     let dedupAttempt = 0
     while (seenRequestIds.has(requestId)) {
       dedupAttempt += 1
       const suffix = dedupAttempt === 1 ? `:${index}` : `:${index}:${dedupAttempt}`
-      const prefixLen = Math.max(0, 128 - suffix.length)
-      requestId = `${baseRequestId.slice(0, prefixLen)}${suffix}`
+      requestId = `${baseRequestId}${suffix}`
     }
     seenRequestIds.add(requestId)
 
@@ -277,20 +289,22 @@ export function sanitizeTurnPayload(input: TelemetryTurnIngestInput): TelemetryT
       rawCacheWrite !== undefined ? Math.max(rawCacheWrite, tierSum) : undefined
 
     const reqStartedAt = rawReq.startedAt ? toValidIsoTimestamp(rawReq.startedAt) : undefined
-    const ttftMs =
-      rawReq.ttftMs === null
-        ? null
-        : rawReq.ttftMs !== undefined
-          ? toNonNegativeInt(rawReq.ttftMs)
-          : undefined
+    const ttftMs = rawReq.ttftMs === undefined ? undefined : normalizedTiming(rawReq.ttftMs)
 
+    const provider = description(rawReq.provider, 64)
+    const subagentRole =
+      rawReq.subagentRole && isAllowedTelemetryTag('agent', rawReq.subagentRole)
+        ? rawReq.subagentRole
+        : undefined
+    const reasoningEffort = description(rawReq.reasoningEffort, 32).toLowerCase()
+    const errorCode = description(rawReq.errorCode, 64)
     const reqTags = sanitizeTags(rawReq.tags)
     const normalizedReq: TelemetryRequestInput = {
       requestId,
       sequence,
-      model: truncateString(rawReq.model.trim() || 'unknown', 128),
+      model: description(rawReq.model, 128) || 'unknown',
       type: rawReq.type,
-      durationMs: toNonNegativeInt(rawReq.durationMs),
+      durationMs: normalizedTiming(rawReq.durationMs) ?? 0,
       usage: {
         inputTokens,
         outputTokens,
@@ -299,17 +313,11 @@ export function sanitizeTurnPayload(input: TelemetryTurnIngestInput): TelemetryT
         ...(cacheWriteTiers && cacheWriteTiers.length > 0 ? { cacheWriteTiers } : {}),
         ...(reasoningTokens !== undefined ? { reasoningTokens } : {}),
       },
-      ...(rawReq.provider?.trim() ? { provider: truncateString(rawReq.provider.trim(), 64) } : {}),
-      ...(rawReq.subagentRole?.trim()
-        ? { subagentRole: truncateString(rawReq.subagentRole.trim(), 64) }
-        : {}),
-      ...(rawReq.reasoningEffort?.trim()
-        ? { reasoningEffort: truncateString(rawReq.reasoningEffort.trim().toLowerCase(), 32) }
-        : {}),
+      ...(provider ? { provider } : {}),
+      ...(subagentRole ? { subagentRole } : {}),
+      ...(reasoningEffort ? { reasoningEffort } : {}),
       ...(rawReq.status ? { status: rawReq.status } : {}),
-      ...(rawReq.errorCode?.trim()
-        ? { errorCode: truncateString(rawReq.errorCode.trim(), 64) }
-        : {}),
+      ...(errorCode ? { errorCode } : {}),
       ...(rawReq.httpStatus !== undefined &&
       Number.isInteger(rawReq.httpStatus) &&
       rawReq.httpStatus >= 100 &&
@@ -327,26 +335,33 @@ export function sanitizeTurnPayload(input: TelemetryTurnIngestInput): TelemetryT
   }
 
   const turnTags = sanitizeTags(input.tags)
+  const rawParentTurnId = normalizeIdentifier(input.parentTurnId)
   return {
+    ...(input.identityVersion === 2
+      ? { identityVersion: 2, ...(input.projectId ? { projectId: input.projectId } : {}) }
+      : {}),
     sessionId,
     turnId,
     harness,
     endedAt,
     durationMs,
+    ...(input.durationSource
+      ? { durationSource: durationMs ? input.durationSource : 'unknown' }
+      : {}),
     requests,
-    ...(input.parentTurnId?.trim()
-      ? { parentTurnId: boundIdentifier(input.parentTurnId.trim(), 128) }
-      : {}),
-    ...(input.harnessVersion?.trim()
-      ? { harnessVersion: truncateString(input.harnessVersion.trim(), 64) }
-      : {}),
-    ...(input.projectKey?.trim()
-      ? { projectKey: truncateString(input.projectKey.trim(), 128) }
-      : {}),
+    ...(rawParentTurnId ? { parentTurnId: rawParentTurnId } : {}),
+    ...(harnessVersion ? { harnessVersion } : {}),
+    ...(projectKey ? { projectKey } : {}),
     ...(input.status ? { status: input.status } : {}),
     ...(startedAt ? { startedAt } : {}),
     ...(turnTags ? { tags: turnTags } : {}),
   }
+}
+
+function normalizedTiming(value: number | null): number | null {
+  if (value === null || value < 0) return null
+  const rounded = Math.round(value)
+  return isTelemetryTiming(rounded) ? rounded : null
 }
 
 function sanitizeCacheWriteTiers(tiers?: readonly CacheWriteTier[]): CacheWriteTier[] | undefined {
@@ -364,13 +379,19 @@ function sanitizeCacheWriteTiers(tiers?: readonly CacheWriteTier[]): CacheWriteT
   return result.length > 0 ? result : undefined
 }
 
+export function isSafeWireTag(key: string, value: string): boolean {
+  return isAllowedTelemetryTag(key, value) && !/^(?:[./~]|.*:\/\/)/.test(value)
+}
+
 function sanitizeTags(tags?: Record<string, string>): Record<string, string> | undefined {
   if (!tags) return undefined
   const cleaned: Record<string, string> = {}
   for (const [key, value] of Object.entries(tags)) {
-    const trimmedKey = key.trim()
-    if (!trimmedKey || typeof value !== 'string') continue
-    cleaned[truncateString(trimmedKey, 64)] = truncateString(value, 256)
+    if (
+      typeof value === 'string' &&
+      (Object.hasOwn(TELEMETRY_IDENTITY_TAG_DOMAINS, key) || isSafeWireTag(key, value))
+    )
+      cleaned[key] = value
   }
   return Object.keys(cleaned).length > 0 ? cleaned : undefined
 }
@@ -391,37 +412,4 @@ export function toValidIsoTimestamp(raw: string | undefined): string | undefined
 
 export function truncateString(value: string, maxLength: number): string {
   return value.length <= maxLength ? value : value.slice(0, maxLength)
-}
-
-const HASH_SCOPE_MAX_LENGTH = 64
-const SCOPED_HASH_DIGEST_LENGTH = 24
-const STANDALONE_HASH_DIGEST_LENGTH = 32
-
-/**
- * Bounds an identifier to `maxLength` characters without losing uniqueness or
- * leaking raw base64/JWT token fragments from overlong provider cursors.
- *
- * - Values within `maxLength` are returned verbatim (100% compatible with existing IDs).
- * - Overlong colon-delimited IDs with a short leading scope (e.g. `<sessionId>:<longToken>`)
- *   preserve the leading scope and hash the full value: `<scope>:h:<24-hex sha256>`.
- * - Other overlong values collapse to a deterministic hash: `h:<32-hex sha256>`.
- */
-export function boundIdentifier(value: string, maxLength: number): string {
-  if (value.length <= maxLength) {
-    return value
-  }
-  const fullDigest = createHash('sha256').update(value).digest('hex')
-  const colonIdx = value.indexOf(':')
-  if (colonIdx > 0 && colonIdx <= HASH_SCOPE_MAX_LENGTH) {
-    const scope = value.slice(0, colonIdx)
-    const scoped = `${scope}:h:${fullDigest.slice(0, SCOPED_HASH_DIGEST_LENGTH)}`
-    if (scoped.length <= maxLength) {
-      return scoped
-    }
-  }
-  const standalone = `h:${fullDigest.slice(0, STANDALONE_HASH_DIGEST_LENGTH)}`
-  if (standalone.length <= maxLength) {
-    return standalone
-  }
-  return fullDigest.slice(0, Math.max(0, maxLength))
 }

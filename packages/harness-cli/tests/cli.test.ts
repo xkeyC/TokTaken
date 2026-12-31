@@ -1,13 +1,16 @@
+import { identities } from './wire-fixture.js'
 import assert from 'node:assert/strict'
-import { mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises'
+import { access, mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { describe, it } from 'node:test'
 import {
   createReporterLogger,
   DiskSpoolStore,
+  HarnessRegistry,
   FileCursorStore,
   loadReporterConfig,
+  RelayClient,
   RelayServer,
   resolveReporterPaths,
   TelemetryReporter,
@@ -29,6 +32,185 @@ import {
 } from '../src/index.js'
 
 describe('toktaken CLI', () => {
+  it('stops an existing relay on global disable and does not create one when already stopped', async () => {
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'toktaken-cli-disable-relay-'))
+    const env = {
+      TOKTAKEN_CONFIG_DIR: path.join(tmpDir, 'config'),
+      TOKTAKEN_STATE_DIR: path.join(tmpDir, 'state'),
+    }
+    const paths = resolveReporterPaths({ env })
+    const registry = createDefaultHarnessRegistry({ homeDir: tmpDir })
+    const relay = new RelayServer({ paths, env, idleTimeoutMs: 60_000 })
+    try {
+      await relay.start()
+      assert.equal(
+        await runCli({
+          argv: ['config', 'set', '--disabled', 'true'],
+          registry,
+          paths,
+          env,
+          stdout: () => {},
+        }),
+        0
+      )
+      await relay.waitUntilStopped()
+      await assert.rejects(access(paths.relaySocketPath))
+
+      assert.equal(
+        await runCli({
+          argv: ['config', 'set', '--disabled', 'true'],
+          registry,
+          paths,
+          env,
+          stdout: () => {},
+        }),
+        0
+      )
+      await assert.rejects(access(paths.relaySocketPath))
+
+      const hookRegistry = new HarnessRegistry()
+      hookRegistry.register({
+        id: 'alpha',
+        displayName: 'alpha',
+        description: 'alpha',
+        supportedEvents: [],
+        async getStatus() {
+          return { harness: 'alpha', displayName: 'alpha', detected: false, installed: false, details: [] }
+        },
+        async install() {
+          return { harness: 'alpha', installed: true, targetPath: '/tmp', details: [] }
+        },
+        async uninstall() {
+          return { harness: 'alpha', removed: false, targetPath: '/tmp', details: [] }
+        },
+        async handleHook() {
+          return {
+            turns: [],
+            realtime: [{ sessionId: 'disabled', requests: [{ requestId: 'disabled:r1', model: 'gpt-5.4', inputTokens: 1, outputTokens: 1 }] }],
+            stdoutJson: {},
+          }
+        },
+      })
+      assert.equal(
+        await runCli({
+          argv: ['hook', 'alpha', 'Stop'],
+          registry: hookRegistry,
+          paths,
+          env,
+          cliEntryPath: path.join(tmpDir, 'missing-cli-entry.js'),
+          stdinText: '',
+          stdout: () => {},
+        }),
+        0
+      )
+      await assert.rejects(access(paths.relaySocketPath))
+    } finally {
+      await relay.stop()
+      await rm(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  it('keeps the relay for remaining plugins and stops it after the last plugin or all plugins are removed', async () => {
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'toktaken-cli-uninstall-relay-'))
+    const env = {
+      TOKTAKEN_CONFIG_DIR: path.join(tmpDir, 'config'),
+      TOKTAKEN_STATE_DIR: path.join(tmpDir, 'state'),
+    }
+    const paths = resolveReporterPaths({ env })
+    const makeRegistry = () => {
+      const registry = new HarnessRegistry()
+      const installed = new Map([
+        ['alpha', true],
+        ['beta', true],
+      ])
+      for (const id of ['alpha', 'beta']) {
+        registry.register({
+          id,
+          displayName: id,
+          description: id,
+          supportedEvents: [],
+          async getStatus() {
+            return {
+              harness: id,
+              displayName: id,
+              detected: true,
+              installed: installed.get(id) ?? false,
+              details: [],
+            }
+          },
+          async install() {
+            installed.set(id, true)
+            return {
+              harness: id,
+              installed: true,
+              targetPath: '/tmp',
+              details: [],
+            }
+          },
+          async uninstall() {
+            const removed = installed.get(id) ?? false
+            installed.set(id, false)
+            return { harness: id, removed, targetPath: '/tmp', details: [] }
+          },
+          async handleHook() {
+            return { turns: [], stdoutJson: {} }
+          },
+        })
+      }
+      return registry
+    }
+    const registry = makeRegistry()
+    const relay = new RelayServer({ paths, env, idleTimeoutMs: 60_000 })
+    let allRelay: RelayServer | null = null
+    try {
+      await relay.start()
+      assert.equal(
+        await runCli({
+          argv: ['uninstall', 'alpha'],
+          registry,
+          paths,
+          env,
+          stdout: () => {},
+        }),
+        0
+      )
+      assert.ok(await new RelayClient({ socketPath: paths.relaySocketPath }).ping())
+
+      assert.equal(
+        await runCli({
+          argv: ['uninstall', 'beta'],
+          registry,
+          paths,
+          env,
+          stdout: () => {},
+        }),
+        0
+      )
+      await relay.waitUntilStopped()
+      await assert.rejects(access(paths.relaySocketPath))
+
+      const allRegistry = makeRegistry()
+      allRelay = new RelayServer({ paths, env, idleTimeoutMs: 60_000 })
+      await allRelay.start()
+      assert.equal(
+        await runCli({
+          argv: ['uninstall', 'all'],
+          registry: allRegistry,
+          paths,
+          env,
+          stdout: () => {},
+        }),
+        0
+      )
+      await allRelay.waitUntilStopped()
+      await assert.rejects(access(paths.relaySocketPath))
+    } finally {
+      await relay.stop()
+      await allRelay?.stop()
+      await rm(tmpDir, { recursive: true, force: true })
+    }
+  })
+
   it('supports config set/show, install/uninstall, and fail-open hook spooling', async () => {
     const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'toktaken-cli-test-'))
     try {
@@ -68,15 +250,7 @@ describe('toktaken CLI', () => {
 
       // Prepare a synthetic transcript and run `hook antigravity-cli Stop`.
       const convId = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'
-      const logsDir = path.join(
-        tmpDir,
-        '.gemini',
-        'antigravity-cli',
-        'brain',
-        convId,
-        '.system_generated',
-        'logs'
-      )
+      const logsDir = path.join(tmpDir, '.gemini', 'antigravity-cli', 'brain', convId, '.system_generated', 'logs')
       await mkdir(logsDir, { recursive: true })
       const transcriptPath = path.join(logsDir, 'transcript.jsonl')
       await writeFile(
@@ -192,7 +366,10 @@ describe('toktaken CLI', () => {
                 output_tokens: 80,
                 cache_read_input_tokens: 1000,
                 cache_creation_input_tokens: 500,
-                cache_creation: { ephemeral_5m_input_tokens: 500, ephemeral_1h_input_tokens: 0 },
+                cache_creation: {
+                  ephemeral_5m_input_tokens: 500,
+                  ephemeral_1h_input_tokens: 0,
+                },
                 output_tokens_details: { thinking_tokens: 20 },
               },
             },
@@ -232,9 +409,7 @@ describe('toktaken CLI', () => {
       assert.equal(entries[0]?.payload.requests[0]?.provider, 'anthropic')
       assert.equal(entries[0]?.payload.requests[0]?.reasoningEffort, 'medium')
       assert.equal(entries[0]?.payload.requests[0]?.usage.cacheWriteTokens, 500)
-      assert.deepEqual(entries[0]?.payload.requests[0]?.usage.cacheWriteTiers, [
-        { ttlSeconds: 300, tokens: 500 },
-      ])
+      assert.deepEqual(entries[0]?.payload.requests[0]?.usage.cacheWriteTiers, [{ ttlSeconds: 300, tokens: 500 }])
 
       const uninstallCode = await runCli({
         argv: ['uninstall', 'claude-code'],
@@ -261,11 +436,21 @@ describe('toktaken CLI', () => {
 
       // Verify registry canonical IDs and Codex aliases
       const ids = registry.list().map((adapter) => adapter.id)
-      assert.deepEqual(ids, ['antigravity-cli', 'claude-code', 'codex', 'pi', 'opencode'])
+      assert.deepEqual(ids, [
+        'antigravity-cli',
+        'claude-code',
+        'codex',
+        'pi',
+        'opencode',
+        'openclaw',
+        'deepseek-harness',
+      ])
+      assert.equal(registry.get('dsh')?.id, 'deepseek-harness')
       assert.equal(registry.get('codex-cli')?.id, 'codex')
       assert.equal(registry.get('codex-app')?.id, 'codex')
       assert.equal(registry.get('pi')?.id, 'pi')
       assert.equal(registry.get('opencode')?.id, 'opencode')
+      assert.equal(registry.get('openclaw')?.id, 'openclaw')
 
       let listOut = ''
       const listCode = await runCli({
@@ -404,10 +589,22 @@ describe('toktaken CLI', () => {
         upstreams: Array<{ name: string; apiUrl: string; enabled: boolean }>
       }
       assert.deepEqual(
-        listed.upstreams.map((u) => ({ name: u.name, apiUrl: u.apiUrl, enabled: u.enabled })),
+        listed.upstreams.map((u) => ({
+          name: u.name,
+          apiUrl: u.apiUrl,
+          enabled: u.enabled,
+        })),
         [
-          { name: 'default', apiUrl: 'https://prod.example.com', enabled: true },
-          { name: 'staging', apiUrl: 'https://staging.example.com', enabled: true },
+          {
+            name: 'default',
+            apiUrl: 'https://prod.example.com',
+            enabled: true,
+          },
+          {
+            name: 'staging',
+            apiUrl: 'https://staging.example.com',
+            enabled: true,
+          },
         ]
       )
 
@@ -446,16 +643,23 @@ describe('toktaken CLI', () => {
 
       const ingestCalls: Array<{ url: string; auth: string | null }> = []
       const mockFetch: typeof fetch = async (input, init) => {
+        if (String(input).endsWith('/project-labels')) return Response.json({ data: JSON.parse(String(init?.body)) })
         const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
         if (url.endsWith('/api/v1/health')) {
           return new Response(
-            JSON.stringify({ data: { service: 'toktaken-api', telemetryDriver: 'postgres' } }),
+            JSON.stringify({
+              data: { service: 'toktaken-api', telemetryDriver: 'postgres' },
+            }),
             { status: 200 }
           )
         }
         const headers = new Headers(init?.headers)
         ingestCalls.push({ url, auth: headers.get('authorization') })
-        const body = JSON.parse(String(init?.body)) as { turnId: string; sessionId: string; requests: unknown[] }
+        const body = JSON.parse(String(init?.body)) as {
+          turnId: string
+          sessionId: string
+          requests: unknown[]
+        }
         return new Response(
           JSON.stringify({
             data: {
@@ -495,16 +699,13 @@ describe('toktaken CLI', () => {
       assert.equal(ingestCalls.length, 2)
       assert.ok(
         ingestCalls.some(
-          (c) =>
-            c.url === 'https://prod.example.com/api/v1/ingest/turns' &&
-            c.auth === 'Bearer tt_dev_prod_key_111111'
+          (c) => c.url === 'https://prod.example.com/api/v1/ingest/turns' && c.auth === 'Bearer tt_dev_prod_key_111111'
         )
       )
       assert.ok(
         ingestCalls.some(
           (c) =>
-            c.url === 'https://staging.example.com/api/v1/ingest/turns' &&
-            c.auth === 'Bearer tt_dev_staging_key_222222'
+            c.url === 'https://staging.example.com/api/v1/ingest/turns' && c.auth === 'Bearer tt_dev_staging_key_222222'
         )
       )
 
@@ -544,7 +745,11 @@ describe('toktaken CLI', () => {
         0
       )
       const statusJson = JSON.parse(statusOut) as {
-        upstreams: Array<{ name: string; health: { ok: boolean }; pendingSpool: number }>
+        upstreams: Array<{
+          name: string
+          health: { ok: boolean }
+          pendingSpool: number
+        }>
       }
       assert.equal(statusJson.upstreams.length, 2)
       assert.equal(statusJson.upstreams[0]?.health.ok, true)
@@ -552,15 +757,33 @@ describe('toktaken CLI', () => {
 
       // 6. Disable, re-enable, and remove staging.
       assert.equal(
-        await runCli({ argv: ['upstream', 'disable', 'staging'], registry, paths, env, stdout: () => {} }),
+        await runCli({
+          argv: ['upstream', 'disable', 'staging'],
+          registry,
+          paths,
+          env,
+          stdout: () => {},
+        }),
         0
       )
       assert.equal(
-        await runCli({ argv: ['upstream', 'enable', 'staging'], registry, paths, env, stdout: () => {} }),
+        await runCli({
+          argv: ['upstream', 'enable', 'staging'],
+          registry,
+          paths,
+          env,
+          stdout: () => {},
+        }),
         0
       )
       assert.equal(
-        await runCli({ argv: ['upstream', 'remove', 'staging'], registry, paths, env, stdout: () => {} }),
+        await runCli({
+          argv: ['upstream', 'remove', 'staging'],
+          registry,
+          paths,
+          env,
+          stdout: () => {},
+        }),
         0
       )
     } finally {
@@ -607,17 +830,27 @@ describe('toktaken CLI', () => {
       const realtimeReceived: TelemetryRealtimeIngestInput[] = []
       const turnsReceived: string[] = []
       const mockFetch: typeof fetch = async (input, init) => {
+        if (String(input).endsWith('/project-labels')) return Response.json({ data: JSON.parse(String(init?.body)) })
         const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
         if (url.endsWith('/api/v1/health')) {
-          return new Response(JSON.stringify({ data: { service: 'api', telemetryDriver: 'postgres' } }), {
-            status: 200,
-          })
+          return new Response(
+            JSON.stringify({
+              data: { service: 'api', telemetryDriver: 'postgres' },
+            }),
+            {
+              status: 200,
+            }
+          )
         }
         if (url.endsWith('/api/v1/ingest/realtime')) {
           realtimeReceived.push(JSON.parse(String(init?.body)) as TelemetryRealtimeIngestInput)
           return new Response(null, { status: 204 })
         }
-        const body = JSON.parse(String(init?.body)) as { turnId: string; sessionId: string; requests: unknown[] }
+        const body = JSON.parse(String(init?.body)) as {
+          turnId: string
+          sessionId: string
+          requests: unknown[]
+        }
         turnsReceived.push(body.turnId)
         return new Response(
           JSON.stringify({
@@ -655,7 +888,10 @@ describe('toktaken CLI', () => {
         }),
         0
       )
-      const parsedRelayStatus = JSON.parse(relayJsonOut) as { running: boolean; pid: number }
+      const parsedRelayStatus = JSON.parse(relayJsonOut) as {
+        running: boolean
+        pid: number
+      }
       assert.equal(parsedRelayStatus.running, true)
       assert.equal(parsedRelayStatus.pid, process.pid)
 
@@ -677,15 +913,7 @@ describe('toktaken CLI', () => {
 
       // 3. Invoke `hook antigravity-cli PostInvocation` -> sends realtime pulse through RelayServer!
       const convId = '77777777-8888-9999-aaaa-bbbbbbbbbbbb'
-      const logsDir = path.join(
-        tmpDir,
-        '.gemini',
-        'antigravity-cli',
-        'brain',
-        convId,
-        '.system_generated',
-        'logs'
-      )
+      const logsDir = path.join(tmpDir, '.gemini', 'antigravity-cli', 'brain', convId, '.system_generated', 'logs')
       await mkdir(logsDir, { recursive: true })
       const transcriptPath = path.join(logsDir, 'transcript.jsonl')
       await writeFile(
@@ -737,7 +965,7 @@ describe('toktaken CLI', () => {
         await new Promise((r) => setTimeout(r, 20))
       }
       assert.equal(realtimeReceived.length, 1)
-      assert.equal(realtimeReceived[0]?.requests[0]?.requestId, `${convId}:step:1`)
+      assert.equal(realtimeReceived[0]?.requests[0]?.requestId, (await identities(paths, env)).request(convId, `${convId}:step:1`))
 
       // 4. Invoke `hook antigravity-cli Stop --sync` -> routes spool flush through RelayServer!
       assert.equal(
@@ -757,7 +985,7 @@ describe('toktaken CLI', () => {
         }),
         0
       )
-      assert.deepEqual(turnsReceived, [`${convId}:t:0`])
+      assert.deepEqual(turnsReceived, [(await identities(paths, env)).id(`${convId}:t:0`)])
 
       // 5. `toktaken relay stop` shuts down the running relay cleanly.
       let stopOut = ''
@@ -793,14 +1021,7 @@ describe('toktaken CLI', () => {
       const registry = createDefaultHarnessRegistry({ homeDir: tmpDir })
 
       await runCli({
-        argv: [
-          'config',
-          'set',
-          '--api-url',
-          'https://sync.example.com',
-          '--device-key',
-          'tt_dev_sync_all_key_123456',
-        ],
+        argv: ['config', 'set', '--api-url', 'https://sync.example.com', '--device-key', 'tt_dev_sync_all_key_123456'],
         registry,
         paths,
         env,
@@ -809,15 +1030,7 @@ describe('toktaken CLI', () => {
 
       // Seed both Antigravity CLI and Claude Code sessions
       const convId = 'aaaaaaaa-bbbb-cccc-dddd-ffffffffffff'
-      const agyLogsDir = path.join(
-        tmpDir,
-        '.gemini',
-        'antigravity-cli',
-        'brain',
-        convId,
-        '.system_generated',
-        'logs'
-      )
+      const agyLogsDir = path.join(tmpDir, '.gemini', 'antigravity-cli', 'brain', convId, '.system_generated', 'logs')
       await mkdir(agyLogsDir, { recursive: true })
       await writeFile(
         path.join(agyLogsDir, 'transcript.jsonl'),
@@ -874,16 +1087,18 @@ describe('toktaken CLI', () => {
 
       const receivedHarnesses: string[] = []
       const mockFetch: typeof fetch = async (input, init) => {
-        const url =
-          typeof input === 'string'
-            ? input
-            : input instanceof URL
-              ? input.toString()
-              : input.url
+        if (String(input).endsWith('/project-labels')) return Response.json({ data: JSON.parse(String(init?.body)) })
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
         const body = JSON.parse(String(init?.body)) as Record<string, unknown>
 
         if (url.endsWith('/api/v1/ingest/turns/batch')) {
-          const turns = (body.turns as Array<{ harness: string; turnId: string; sessionId: string; requests: unknown[] }>) ?? []
+          const turns =
+            (body.turns as Array<{
+              harness: string
+              turnId: string
+              sessionId: string
+              requests: unknown[]
+            }>) ?? []
           for (const t of turns) receivedHarnesses.push(t.harness)
           return new Response(
             JSON.stringify({
@@ -906,7 +1121,12 @@ describe('toktaken CLI', () => {
           )
         }
 
-        const single = body as { harness: string; turnId: string; sessionId: string; requests: unknown[] }
+        const single = body as {
+          harness: string
+          turnId: string
+          sessionId: string
+          requests: unknown[]
+        }
         receivedHarnesses.push(single.harness)
         return new Response(
           JSON.stringify({
@@ -945,7 +1165,7 @@ describe('toktaken CLI', () => {
       assert.match(syncAllOut, /Flush result: sent=2/)
       assert.deepEqual(receivedHarnesses.sort(), ['antigravity-cli', 'claude-code'])
 
-      // Re-run with liveProgress: true and includeReported: true to verify live TTY progress bars
+      // Re-run with liveProgress: true and includeReported: true to verify live TUI dashboard
       let liveOut = ''
       const liveResult = await runHistoricalSync({
         adapters: registry.list(),
@@ -959,11 +1179,16 @@ describe('toktaken CLI', () => {
         },
       })
       assert.equal(liveResult.exitCode, 0)
-      assert.match(liveOut, /\r\x1b\[2K/)
-      assert.match(liveOut, /扫描 antigravity-cli/)
-      assert.match(liveOut, /扫描 claude-code/)
-      assert.match(liveOut, /上传进度/)
+      assert.match(liveOut, /\x1b\[\?2026h/)
+      assert.match(liveOut, /\x1b\[\d+A\r/)
+      assert.match(liveOut, /\x1b\[\?25l/)
+      assert.match(liveOut, /\x1b\[\?25h/)
+      assert.match(liveOut, /数据源扫描/)
+      assert.match(liveOut, /antigravity-cli/)
+      assert.match(liveOut, /claude-code/)
+      assert.match(liveOut, /数据上报/)
       assert.match(liveOut, /100% · 2\/2 · 剩余 0/)
+      await assert.rejects(access(paths.relaySocketPath))
     } finally {
       await rm(tmpDir, { recursive: true, force: true })
     }
@@ -1002,20 +1227,14 @@ describe('toktaken CLI', () => {
       const receivedTurnIds = new Set<string>()
       let peakSpoolFiles = 0
       const mockFetch: typeof fetch = async (input, init) => {
+        if (String(input).endsWith('/project-labels')) return Response.json({ data: JSON.parse(String(init?.body)) })
         const spoolFiles = await readdir(paths.spoolDir).catch(() => [])
         const jsonCount = spoolFiles.filter((name) => name.endsWith('.json')).length
         if (jsonCount > peakSpoolFiles) {
           peakSpoolFiles = jsonCount
         }
-        const url =
-          typeof input === 'string'
-            ? input
-            : input instanceof URL
-              ? input.toString()
-              : input.url
-        const body = JSON.parse(String(init?.body)) as
-          | { turns: TelemetryTurnIngestInput[] }
-          | TelemetryTurnIngestInput
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+        const body = JSON.parse(String(init?.body)) as { turns: TelemetryTurnIngestInput[] } | TelemetryTurnIngestInput
         if (url.endsWith('/api/v1/ingest/turns/batch') && 'turns' in body) {
           for (const turn of body.turns) receivedTurnIds.add(turn.turnId)
           return new Response(
@@ -1078,7 +1297,7 @@ describe('toktaken CLI', () => {
       assert.match(out1, /100% · 1,250\/1,250 · 剩余 0/)
 
       // Verify all 625 session cursors persisted and a second incremental sync finds 0 new turns.
-      const cursorStore = new FileCursorStore(paths.cursorDir)
+      const cursorStore = new FileCursorStore(paths.cursorDir, { configDir: paths.configDir })
       assert.equal((await cursorStore.getSession('codex', 'codex-sess-0000'))?.lastStepIndex, 2)
       assert.equal((await cursorStore.getSession('codex', 'codex-sess-0312'))?.lastStepIndex, 2)
       assert.equal((await cursorStore.getSession('codex', 'codex-sess-0624'))?.lastStepIndex, 2)
@@ -1108,14 +1327,7 @@ describe('toktaken CLI', () => {
       const registry = createDefaultHarnessRegistry({ homeDir: tmpDir })
 
       await runCli({
-        argv: [
-          'config',
-          'set',
-          '--api-url',
-          'https://resume.example.com',
-          '--device-key',
-          'tt_dev_resume_key_123456',
-        ],
+        argv: ['config', 'set', '--api-url', 'https://resume.example.com', '--device-key', 'tt_dev_resume_key_123456'],
         registry,
         paths,
         env,
@@ -1129,14 +1341,19 @@ describe('toktaken CLI', () => {
       let batchCalls = 0
 
       const mockFetch: typeof fetch = async (_input, init) => {
+        if (String(_input).endsWith('/project-labels')) return Response.json({ data: JSON.parse(String(init?.body)) })
         batchCalls += 1
         if (failRequests || batchCalls === 2) {
           return new Response(
-            JSON.stringify({ error: { code: 'E_UPSTREAM_DOWN', message: 'outage' } }),
+            JSON.stringify({
+              error: { code: 'E_UPSTREAM_DOWN', message: 'outage' },
+            }),
             { status: 503 }
           )
         }
-        const body = JSON.parse(String(init?.body)) as { turns: TelemetryTurnIngestInput[] }
+        const body = JSON.parse(String(init?.body)) as {
+          turns: TelemetryTurnIngestInput[]
+        }
         for (const turn of body.turns) deliveredTurnIds.push(turn.turnId)
         return new Response(
           JSON.stringify({
@@ -1179,7 +1396,7 @@ describe('toktaken CLI', () => {
       assert.match(failedOut, /提前中断/)
 
       // Chunk 1 sessions (s0, s1) committed; chunks 2 & 3 sessions (s2, s3, s4) NOT committed.
-      const cursorStore = new FileCursorStore(paths.cursorDir)
+      const cursorStore = new FileCursorStore(paths.cursorDir, { configDir: paths.configDir })
       assert.ok(await cursorStore.getSession('pi', 'pi-sess-0000'))
       assert.ok(await cursorStore.getSession('pi', 'pi-sess-0001'))
       assert.equal(await cursorStore.getSession('pi', 'pi-sess-0002'), null)
@@ -1220,14 +1437,7 @@ describe('toktaken CLI', () => {
       const registry = createDefaultHarnessRegistry({ homeDir: tmpDir })
 
       await runCli({
-        argv: [
-          'config',
-          'set',
-          '--api-url',
-          'https://prod.example.com',
-          '--device-key',
-          'tt_dev_prod_key_123456',
-        ],
+        argv: ['config', 'set', '--api-url', 'https://prod.example.com', '--device-key', 'tt_dev_prod_key_123456'],
         registry,
         paths,
         env,
@@ -1257,18 +1467,18 @@ describe('toktaken CLI', () => {
       const stagingDelivered: string[] = []
 
       const mockFetch: typeof fetch = async (input, init) => {
-        const url =
-          typeof input === 'string'
-            ? input
-            : input instanceof URL
-              ? input.toString()
-              : input.url
-        const body = JSON.parse(String(init?.body)) as { turns: TelemetryTurnIngestInput[] }
+        if (String(input).endsWith('/project-labels')) return Response.json({ data: JSON.parse(String(init?.body)) })
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+        const body = JSON.parse(String(init?.body)) as {
+          turns: TelemetryTurnIngestInput[]
+        }
         if (url.startsWith('https://staging.example.com')) {
           stagingAttemptCalls += 1
           if (stagingDown) {
             return new Response(
-              JSON.stringify({ error: { code: 'E_UPSTREAM_DOWN', message: 'maintenance' } }),
+              JSON.stringify({
+                error: { code: 'E_UPSTREAM_DOWN', message: 'maintenance' },
+              }),
               { status: 503 }
             )
           }
@@ -1307,7 +1517,7 @@ describe('toktaken CLI', () => {
         writeOut: () => {},
       })
 
-      assert.equal(syncResult.exitCode, 0)
+      assert.equal(syncResult.exitCode, 1)
       assert.equal(prodDelivered.length, 12)
       assert.equal(stagingAttemptCalls, 1) // tripped on chunk 1, NOT retried on chunks 2 & 3!
       assert.equal(syncResult.flushSummary?.dropped, 0)
@@ -1318,7 +1528,7 @@ describe('toktaken CLI', () => {
       assert.equal(stagingSummary?.remaining, 12)
 
       // Cursors were NOT advanced because staging still has undelivered turns.
-      const cursorStore = new FileCursorStore(paths.cursorDir)
+      const cursorStore = new FileCursorStore(paths.cursorDir, { configDir: paths.configDir })
       assert.equal(await cursorStore.getSession('opencode', 'opencode-sess-0000'), null)
 
       // Once staging recovers, a plain spool flush drains all 12 turns to staging without re-sending to prod.
@@ -1529,11 +1739,12 @@ describe('toktaken CLI', () => {
       assert.equal(doctorCode, 0)
       assert.match(doctorOut, /\[OUTDATED\] antigravity-cli/)
       assert.match(doctorOut, /\[OUTDATED\] claude-code/)
-      assert.match(doctorOut, /\[OK\] codex/)
+      assert.match(doctorOut, /\[REVIEW\] codex/)
+      assert.match(doctorOut, /\/hooks/)
       assert.match(doctorOut, /plugin version mismatch/)
       assert.match(doctorOut, /检测到 2 个已安装的 Harness 插件与当前 CLI/)
 
-      // 4. `toktaken update` updates ONLY the 2 outdated installed harnesses
+      // 4. `toktaken update` refreshes all installed V1 integrations once, including same-version runners
       let updateOut = ''
       const updateCode = await runCli({
         argv: ['update'],
@@ -1548,8 +1759,8 @@ describe('toktaken CLI', () => {
       assert.equal(updateCode, 0)
       assert.match(updateOut, /Antigravity CLI\s+antigravity-cli\s+v0\.1\.0 -> v/)
       assert.match(updateOut, /Claude Code\s+claude-code\s+unknown -> v/)
-      assert.doesNotMatch(updateOut, /\bcodex\b/)
-      assert.match(updateOut, /Updated 2 Harness Plugins/)
+      assert.match(updateOut, /\bcodex\b/)
+      assert.match(updateOut, /Updated 3 Harness Plugins/)
 
       // Also verify `install all` is concise by default and only shows file paths with `--verbose`
       let installAllOut = ''
@@ -1564,8 +1775,9 @@ describe('toktaken CLI', () => {
         },
       })
       assert.equal(installAllCode, 0)
-      assert.match(installAllOut, /Installed 5 Harnesses/)
+      assert.match(installAllOut, /Installed 6 Harnesses/)
       assert.match(installAllOut, /opencode reload/)
+      assert.match(installAllOut, /openclaw plugins reload/)
       assert.match(installAllOut, /\/reload/)
       assert.doesNotMatch(installAllOut, /Wrote plugin manifest/)
       assert.doesNotMatch(installAllOut, /Wrote fail-open hook runner/)
@@ -1596,7 +1808,9 @@ describe('toktaken CLI', () => {
           afterJsonOut += chunk
         },
       })
-      const afterJson = JSON.parse(afterJsonOut) as { outdatedHarnesses: unknown[] }
+      const afterJson = JSON.parse(afterJsonOut) as {
+        outdatedHarnesses: unknown[]
+      }
       assert.equal(afterJson.outdatedHarnesses.length, 0)
 
       let secondUpdateOut = ''
@@ -1611,18 +1825,14 @@ describe('toktaken CLI', () => {
         },
       })
       assert.equal(secondUpdateCode, 0)
-      assert.match(secondUpdateOut, /All 5 installed Harness plugin\(s\) are already up to date/)
+      assert.match(secondUpdateOut, /All 6 installed Harness plugin\(s\) are already up to date/)
     } finally {
       await rm(tmpDir, { recursive: true, force: true })
     }
   })
 })
 
-function createSyntheticSyncAdapter(
-  harnessId: string,
-  sessionCount: number,
-  turnsPerSession: number
-): HarnessAdapter {
+function createSyntheticSyncAdapter(harnessId: string, sessionCount: number, turnsPerSession: number): HarnessAdapter {
   return {
     id: harnessId,
     displayName: harnessId,
@@ -1638,10 +1848,20 @@ function createSyntheticSyncAdapter(
       }
     },
     async install() {
-      return { harness: harnessId, installed: true, targetPath: '/tmp', details: [] }
+      return {
+        harness: harnessId,
+        installed: true,
+        targetPath: '/tmp',
+        details: [],
+      }
     },
     async uninstall() {
-      return { harness: harnessId, removed: true, targetPath: '/tmp', details: [] }
+      return {
+        harness: harnessId,
+        removed: true,
+        targetPath: '/tmp',
+        details: [],
+      }
     },
     async handleHook() {
       return { turns: [], stdoutJson: {} }
@@ -1649,13 +1869,15 @@ function createSyntheticSyncAdapter(
     async collectTurns(options, deps) {
       const turns: TelemetryTurnIngestInput[] = []
       const cursorUpdates: SessionCursor[] = []
-      options.onProgress?.({ completed: 0, total: sessionCount, turnsFound: 0 })
+      options.onProgress?.({
+        completed: 0,
+        total: sessionCount,
+        turnsFound: 0,
+      })
 
       for (let s = 0; s < sessionCount; s += 1) {
         const sessionId = `${harnessId}-sess-${String(s).padStart(4, '0')}`
-        const cursor = options.includeReported
-          ? null
-          : await deps.cursorStore.getSession(harnessId, sessionId)
+        const cursor = options.includeReported ? null : await deps.cursorStore.getSession(harnessId, sessionId)
         const afterStep = cursor?.lastStepIndex ?? 0
 
         let lastTurnId: string | undefined
@@ -1714,3 +1936,77 @@ function createSyntheticSyncAdapter(
     },
   }
 }
+
+it('estimates the legacy cutoff across a Codex rollout and uploads the whole turn', async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'toktaken-long-turn-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const env = {
+    TOKTAKEN_CONFIG_DIR: path.join(dir, 'config'),
+    TOKTAKEN_STATE_DIR: path.join(dir, 'state'),
+    TOKTAKEN_API_URL: 'http://127.0.0.1:9',
+    TOKTAKEN_DEVICE_KEY: 'tt_dev_synthetic_key',
+  }
+  const paths = resolveReporterPaths({ env })
+  const registry = createDefaultHarnessRegistry({ homeDir: dir })
+  const timestamp = '2026-12-24T04:00:00.000Z'
+  const lines = [
+    { type: 'session_meta', payload: { id: 'session', source: 'cli' } },
+    { type: 'turn_context', payload: { turn_id: 'turn', model: 'gpt-5' } },
+    ...Array.from({ length: 1201 }, (_, i) => ({
+      type: 'token_usage_record',
+      payload: {
+        turn_id: 'turn',
+        response_id: `resp-${i}`,
+        usage: {
+          input_tokens: 18,
+          cached_input_tokens: 8,
+          output_tokens: 2,
+          reasoning_output_tokens: 1,
+        },
+      },
+    })),
+    { type: 'event_msg', payload: { type: 'task_complete', turn_id: 'turn' } },
+  ]
+  await writeFile(
+    path.join(dir, 'rollout-long.jsonl'),
+    lines.map((line) => JSON.stringify({ timestamp, ...line })).join('\n') + '\n'
+  )
+  const turns: TelemetryTurnIngestInput[] = []
+  let output = ''
+  const sync = (...flags: string[]) =>
+    runCli({
+      argv: ['sync', 'codex', '--data-dir', dir, ...flags],
+      paths,
+      registry,
+      env,
+      stdout: (s) => {
+        output += s
+      },
+      fetchImpl: async (_, init) => {
+        const turn = JSON.parse(String(init?.body))
+    if (turn.labels) return Response.json({ data: turn })
+        turns.push(turn)
+        return Response.json({
+          data: {
+            sessionId: turn.sessionId,
+            turnId: turn.turnId,
+            deviceId: 'dev',
+            acceptedRequests: turn.requests.length,
+            duplicate: false,
+            driver: 'postgres',
+          },
+        })
+      },
+    })
+  assert.equal(await sync('--include-reported', '--dry-run'), 0)
+  assert.match(output, /turns=1\s+requests=701\s+tokens=14020/)
+  assert.match(output, /reqs=1201\s+tokens=24020/)
+  assert.equal(turns.length, 0)
+  assert.equal(await sync(), 0)
+  assert.equal(await sync(), 0)
+  assert.equal(turns.length, 1)
+  assert.equal(turns[0]!.turnId, (await identities(paths, env)).id('session:turn'))
+  assert.equal(turns[0]!.requests.length, 1201)
+  assert.equal(turns[0]!.requests.at(-1)?.requestId, (await identities(paths, env)).request('session', 'session:resp-1200'))
+  assert.equal(turns[0]!.requests.at(-1)?.sequence, 1200)
+})

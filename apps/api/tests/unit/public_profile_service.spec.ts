@@ -146,7 +146,7 @@ test.group('PublicProfileService (unit)', () => {
     )
   })
 
-  test('decodes symmetric short ID, aggregates privacy-safe telemetry, enforces 30m turn duration cap, and strips private fields', async ({
+  test('decodes symmetric short ID, aggregates privacy-safe telemetry, requests the low-confidence duration cap, and strips private fields', async ({
     assert,
   }) => {
     const user = makeUser({ id: 42, personalSlug: 'legacy-username-slug' })
@@ -234,6 +234,9 @@ test.group('PublicProfileService (unit)', () => {
             },
           ]
         }
+        assert.equal(query.dimension, 'reasoningEffort')
+        assert.isTrue(query.includeTurnDuration)
+        assert.equal(query.maxTurnDurationMs, 1_800_000)
         return [
           {
             key: 'high',
@@ -277,6 +280,7 @@ test.group('PublicProfileService (unit)', () => {
     assert.equal(response.trend.length, 7)
     assert.equal(response.heatmap.days.length, 365)
     assert.equal(response.reasoningEfforts[0]?.key, 'high')
+    assert.equal(response.reasoningEfforts[0]?.avgTurnDurationMs, 75_000)
 
     const serialized = JSON.stringify(response)
     assert.notInclude(serialized, 'secret@example.com')

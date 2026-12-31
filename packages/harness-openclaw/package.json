@@ -1,0 +1,60 @@
+{
+  "name": "@toktaken/harness-openclaw",
+  "version": "0.4.0",
+  "description": "OpenClaw native Gateway plugin and telemetry adapter for TokTaken",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "files": [
+    "dist",
+    "openclaw.plugin.json",
+    "README.md"
+  ],
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./plugin": {
+      "types": "./dist/openclaw-plugin.d.ts",
+      "import": "./dist/openclaw-plugin.js"
+    }
+  },
+  "openclaw": {
+    "extensions": [
+      "./dist/openclaw-plugin.js"
+    ],
+    "compat": {
+      "pluginApi": ">=2026.11.0"
+    },
+    "build": {
+      "openclawVersion": "2026.12.23"
+    }
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Hanmo123/TokTaken.git",
+    "directory": "packages/harness-openclaw"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "dev": "tsc -p tsconfig.json --watch",
+    "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.test.json",
+    "test": "tsc -p tsconfig.test.json && node --test dist-test/tests/**/*.test.js",
+    "clean": "rm -rf dist dist-test"
+  },
+  "dependencies": {
+    "@toktaken/harness-core": "workspace:*",
+    "@toktaken/shared": "workspace:*"
+  },
+  "devDependencies": {
+    "@types/node": "~26.6.11",
+    "typescript": "^6.0.3"
+  }
+}

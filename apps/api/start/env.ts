@@ -34,6 +34,9 @@ export default await Env.create(new URL('../', import.meta.url), {
 
   // Session
   SESSION_DRIVER: Env.schema.enum(['cookie', 'memory', 'database'] as const),
+  SESSION_AGE: Env.schema.string.optional(),
+  REMEMBER_ME_TOKEN_AGE: Env.schema.string.optional(),
+  REMEMBER_ME_ROTATION_GRACE_SECONDS: Env.schema.number.optional(),
 
   // Control-Plane Database (PostgreSQL)
   DB_HOST: Env.schema.string({ format: 'host' }),
@@ -46,8 +49,15 @@ export default await Env.create(new URL('../', import.meta.url), {
   // Pluggable Time-Series Telemetry Store
   TELEMETRY_STORE_DRIVER: Env.schema.enum.optional(['postgres', 'doris'] as const),
   TELEMETRY_EMBEDDED_ROLLUP_WORKER: Env.schema.boolean.optional(),
+  TELEMETRY_ROLLUP_WORKER_MODE: Env.schema.enum.optional([
+    'disabled',
+    'embedded',
+    'external',
+  ] as const),
   TELEMETRY_ROLLUP_WORKER_INTERVAL_MS: Env.schema.number.optional(),
   TELEMETRY_ROLLUP_READS_ENABLED: Env.schema.boolean.optional(),
+  TELEMETRY_REALTIME_SEED_PAGE_SIZE: Env.schema.number.optional(),
+  TELEMETRY_REALTIME_WS_MAX_BUFFERED_BYTES: Env.schema.number.optional(),
 
   // Optional Apache Doris Configuration (used when TELEMETRY_STORE_DRIVER=doris)
   DORIS_FE_HTTP_URL: Env.schema.string.optional(),

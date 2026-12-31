@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import app from '@adonisjs/core/services/app'
 import { BaseSeeder } from '@adonisjs/lucid/seeders'
 import type {
@@ -13,6 +13,10 @@ import type { AuthenticatedDeviceContext } from '#dtos/device_dto'
 import Device from '#models/device'
 import User from '#models/user'
 import TelemetryIngestService from '#services/telemetry_ingest_service'
+
+function seedId(value: string) {
+  return createHash('sha256').update(value).digest('hex').slice(0, 32)
+}
 
 interface SeedDeviceBlueprint {
   name: string
@@ -210,7 +214,7 @@ export default class PersonalTelemetrySeeder extends BaseSeeder {
         const deviceBlueprint = pickWeighted(rng, SEED_DEVICES)
         const device = devices.get(deviceBlueprint.name)!
         const harness = pickWeighted(rng, HARNESSES)
-        const projectKey = pickOne(rng, PROJECTS)
+        const projectSeed = pickOne(rng, PROJECTS)
 
         const endedAtMs = pickTurnEndedAtMs(
           rng,
@@ -284,7 +288,7 @@ export default class PersonalTelemetrySeeder extends BaseSeeder {
           cursorMs += durationMs
 
           requests.push({
-            requestId: `seed-req-${turnPad}-${seq}`,
+            requestId: seedId(`seed-req-${turnPad}-${seq}`),
             sequence: seq,
             provider: modelSpec.provider,
             model: modelSpec.model,
@@ -310,11 +314,12 @@ export default class PersonalTelemetrySeeder extends BaseSeeder {
         }
 
         const turnInput: TelemetryTurnIngestInput = {
-          sessionId,
-          turnId,
+          identityVersion: 2,
+          sessionId: seedId(sessionId),
+          turnId: seedId(turnId),
           harness: harness.name,
           harnessVersion: harness.version,
-          projectKey,
+          projectId: seedId(projectSeed),
           status: hasError && rng() < 0.4 ? 'error' : 'completed',
           startedAt: new Date(turnStartedAtMs).toISOString(),
           endedAt: new Date(endedAtMs).toISOString(),

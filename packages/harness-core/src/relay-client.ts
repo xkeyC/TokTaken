@@ -1,7 +1,8 @@
 import { spawn } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import net from 'node:net'
-import type { TelemetryRealtimeIngestInput } from '@toktaken/shared'
+import { isWirePulse, type RoutedPulse } from './wire.js'
+import { validLocalId } from './config.js'
 import type { TelemetryReporter } from './reporter.js'
 import type {
   RelayFlushResponse,
@@ -83,12 +84,20 @@ export class RelayClient {
     }
   }
 
+  /** Wake the retry timer without requesting an upload of the durable backlog. */
+  async ensureStarted(spawnSpec: RelaySpawnSpec): Promise<boolean> {
+    try {
+      const reply = await this.sendWithAutoSpawn({ type: 'ping' }, this.connectTimeoutMs, spawnSpec)
+      return reply.ok && 'pid' in reply
+    } catch {
+      return false
+    }
+  }
+
   async stop(timeoutMs = 3_000): Promise<boolean> {
     try {
-      const response = (await this.sendRawRequest(
-        { type: 'stop' },
-        timeoutMs
-      )) as RelayStopResponse | { ok: false; error: string }
+      const response = (await this.sendRawRequest({ type: 'stop' }, timeoutMs)) as
+        RelayStopResponse | { ok: false; error: string }
       return response.ok === true
     } catch {
       return false
@@ -100,10 +109,14 @@ export class RelayClient {
    * Spawns the relay on demand when `spawnSpec` is provided, and fails open without throwing.
    */
   async sendRealtime(
-    batches: readonly TelemetryRealtimeIngestInput[],
+    batches: readonly RoutedPulse[],
     spawnSpec?: RelaySpawnSpec
   ): Promise<boolean> {
     const nonEmpty = batches.filter((batch) => batch && batch.requests.length > 0)
+    if (
+      nonEmpty.some(({ upstreamId, ...pulse }) => !validLocalId(upstreamId) || !isWirePulse(pulse))
+    )
+      return false
     if (nonEmpty.length === 0) {
       return true
     }
@@ -143,11 +156,8 @@ export class RelayClient {
     const timeoutMs = options.wait ? this.requestTimeoutMs : this.connectTimeoutMs
 
     try {
-      const response = (await this.sendWithAutoSpawn(
-        ipcReq,
-        timeoutMs,
-        spawnSpec
-      )) as RelayFlushResponse | { ok: false; error: string }
+      const response = (await this.sendWithAutoSpawn(ipcReq, timeoutMs, spawnSpec)) as
+        RelayFlushResponse | { ok: false; error: string }
 
       if (!response.ok) {
         throw new RegistryOrFlushError(response.error)
@@ -322,10 +332,7 @@ function isConnectMissingError(error: unknown): boolean {
 
 function canSpawnRelay(spec: RelaySpawnSpec): boolean {
   return Boolean(
-    spec.nodePath &&
-      spec.cliEntryPath &&
-      existsSync(spec.nodePath) &&
-      existsSync(spec.cliEntryPath)
+    spec.nodePath && spec.cliEntryPath && existsSync(spec.nodePath) && existsSync(spec.cliEntryPath)
   )
 }
 

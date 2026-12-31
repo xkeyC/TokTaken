@@ -1,6 +1,6 @@
 {
   "name": "@toktaken/harness-opencode",
-  "version": "0.3.2",
+  "version": "0.4.0",
   "description": "OpenCode harness telemetry adapter for TokTaken",
   "type": "module",
   "main": "./dist/index.js",

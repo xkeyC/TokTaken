@@ -21,11 +21,36 @@ export function createReporterLogger(options: CreateLoggerOptions = {}): Reporte
 
   let dirReady = false
 
-  function emit(level: 'debug' | 'info' | 'warn' | 'error', message: string, meta?: Record<string, unknown>) {
+  function emit(
+    level: 'debug' | 'info' | 'warn' | 'error',
+    message: string,
+    meta?: Record<string, unknown>
+  ) {
     if (level === 'debug' && !debugEnabled) {
       return
     }
 
+    // Messages are static event names. Never serialize source identifiers, paths,
+    // upstream responses or exception text, even when debug logging is enabled.
+    const safe = Object.entries(meta ?? {}).filter(
+      ([name, value]) =>
+        (typeof value === 'number' &&
+          [
+            'queued',
+            'rejected',
+            'persisted',
+            'status',
+            'count',
+            'attempts',
+            'durationMs',
+            'timeoutMs',
+            'delayMs',
+          ].includes(name)) ||
+        (name === 'reason' &&
+          ['invalid_id', 'id_too_long', 'invalid_key'].includes(String(value))) ||
+        (name === 'code' && value === 'E_CLIENT_UPGRADE_REQUIRED')
+    )
+    meta = safe.length ? Object.fromEntries(safe) : undefined
     const line = JSON.stringify({
       ts: new Date().toISOString(),
       level,
@@ -35,7 +60,9 @@ export function createReporterLogger(options: CreateLoggerOptions = {}): Reporte
 
     if (writeStderr) {
       try {
-        process.stderr.write(`[toktaken:${level}] ${message}${meta ? ` ${JSON.stringify(meta)}` : ''}\n`)
+        process.stderr.write(
+          `[toktaken:${level}] ${message}${meta ? ` ${JSON.stringify(meta)}` : ''}\n`
+        )
       } catch {
         // Ignore broken pipe on stderr.
       }

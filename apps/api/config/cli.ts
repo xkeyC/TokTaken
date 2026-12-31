@@ -4,7 +4,7 @@ import { normalizeClientVersion } from '@toktaken/shared'
 import env from '#start/env'
 
 const DEFAULT_CLI_PACKAGE_NAME = '@toktaken/harness-cli'
-const FALLBACK_CLI_VERSION = '0.3.2'
+const FALLBACK_CLI_VERSION = '0.4.0'
 const DEFAULT_CLI_UPGRADE_COMMAND = 'npm i -g @toktaken/harness-cli@latest'
 const DEFAULT_CLI_RELEASE_NOTES_URL = 'https://github.com/Hanmo123/TokTaken/releases'
 

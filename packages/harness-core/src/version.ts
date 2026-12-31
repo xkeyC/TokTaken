@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { normalizeClientVersion } from '@toktaken/shared'
 
-const FALLBACK_REPORTER_VERSION = '0.3.2'
+const FALLBACK_REPORTER_VERSION = '0.4.0'
 
 /**
  * Resolves a package's own `version` field from its nearest `package.json`

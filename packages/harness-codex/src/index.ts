@@ -1,4 +1,6 @@
 export * from './adapter.js'
+export * from './codex-app-server.js'
+export * from './plugin.js'
 export * from './hooks-config.js'
 export * from './rollout-parser.js'
 export * from './types.js'

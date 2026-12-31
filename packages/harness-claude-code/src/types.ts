@@ -40,6 +40,11 @@ export interface ClaudeCodeMessage {
 export interface ClaudeCodeTranscriptEntry {
   type?: string
   subtype?: string
+  id?: string
+  requestRef?: string
+  retryInMs?: number
+  permissionDecision?: { source?: string; decision?: string }
+  sourceToolUseID?: string
   uuid?: string
   parentUuid?: string | null
   sessionId?: string

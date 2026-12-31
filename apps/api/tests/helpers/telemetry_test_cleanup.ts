@@ -4,6 +4,7 @@ import DeviceAuthService from '#services/device_auth_service'
 import { RealtimeTelemetryStoreContract } from '#telemetry/realtime/realtime_store_contract'
 
 const ROLLUP_AND_STATE_TABLES = [
+  'telemetry_project_directory',
   'telemetry_dirty_buckets',
   'telemetry_user_watermarks',
   'telemetry_turn_rollup_1h',

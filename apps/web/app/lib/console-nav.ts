@@ -27,6 +27,15 @@ export const CONSOLE_NAV_ITEMS: ConsoleNavItem[] = [
     keywords: '模型 工具 harness 推理强度 模型速度 轮均耗时 缓存命中率 预估额度 models tools reasoning',
   },
   {
+    id: 'projects',
+    label: '项目备注',
+    to: '/projects',
+    icon: 'folder_open',
+    tone: 'cyan',
+    scope: 'personal',
+    keywords: '项目 备注 别名 脱敏 短码 筛选 projects alias masked',
+  },
+  {
     id: 'org-trends',
     label: '趋势',
     to: '/trends',

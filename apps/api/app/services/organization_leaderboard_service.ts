@@ -9,20 +9,21 @@ import type {
   OrganizationLeaderboardSummary,
   OrganizationMemberSummary,
   TelemetryBreakdownItem,
-  TelemetryFilter,
 } from '@toktaken/shared'
 import { OrganizationNotFoundException } from '#exceptions/organization_exception'
 import OrganizationRepository from '#repositories/organization_repository'
 import ModelPricingService, { type ModelUsageEntry } from '#services/model_pricing_service'
+import {
+  topCompanions,
+  countDistinctOwnersByDimension,
+  readLeaderboardBreakdowns,
+} from '#services/leaderboard_breakdowns'
 import { resolveOverviewTrendWindow } from '#services/overview_trend_windows'
 import { CACHE_HIT_RATE_MIN_ELIGIBLE_TOKENS } from '#services/public_leaderboard_service'
 import { TelemetryStoreContract } from '#telemetry/contracts/telemetry_store_contract'
 
 const DEFAULT_LEADERBOARD_LIMIT = 100
 const MAX_LEADERBOARD_LIMIT = 200
-const DIMENSION_BREAKDOWN_LIMIT = 200
-const HARNESS_BREAKDOWN_LIMIT = 100
-const MODEL_HARNESS_PAIR_LIMIT = 1_000
 const RATE_PRECISION = 10_000
 const COST_PRECISION = 10_000
 
@@ -46,31 +47,6 @@ function clampedRate(numerator: number, denominator: number): number {
     return 0
   }
   return Math.min(1, Math.max(0, numerator / denominator))
-}
-
-function pickTopSecondaryByPrimary(rows: readonly TelemetryBreakdownItem[]): Map<string, string> {
-  const bestByPrimary = new Map<string, { secondaryKey: string; totalTokens: number }>()
-  for (const row of rows) {
-    const primaryKey = row.key
-    const secondaryKey = row.secondaryKey?.trim()
-    if (!primaryKey || !secondaryKey || row.totalTokens <= 0) continue
-
-    const existing = bestByPrimary.get(primaryKey)
-    if (
-      !existing ||
-      row.totalTokens > existing.totalTokens ||
-      (row.totalTokens === existing.totalTokens &&
-        secondaryKey.localeCompare(existing.secondaryKey) < 0)
-    ) {
-      bestByPrimary.set(primaryKey, { secondaryKey, totalTokens: row.totalTokens })
-    }
-  }
-
-  const result = new Map<string, string>()
-  for (const [primaryKey, entry] of bestByPrimary.entries()) {
-    result.set(primaryKey, entry.secondaryKey)
-  }
-  return result
 }
 
 function buildCostByKeyFromModelPairs(
@@ -181,8 +157,8 @@ export function buildOrganizationLeaderboardMembers(options: {
     memberByIdKey.set(String(member.userId), member)
   }
 
-  const topModelByUser = pickTopSecondaryByPrimary(userModelBreakdowns)
-  const topHarnessByUser = pickTopSecondaryByPrimary(userHarnessBreakdowns)
+  const topModelByUser = topCompanions(userModelBreakdowns)
+  const topHarnessByUser = topCompanions(userHarnessBreakdowns)
   const needsFallbackCost = userBreakdowns.some((row) => typeof row.totalCostUsd !== 'number')
   const costByUser = needsFallbackCost
     ? buildCostByKeyFromModelPairs(userModelBreakdowns, modelPricingService, {
@@ -256,7 +232,10 @@ export function buildOrganizationLeaderboardMembers(options: {
     if (b.totalTokens !== a.totalTokens) return b.totalTokens - a.totalTokens
     if (b.estimatedCostUsd !== a.estimatedCostUsd) return b.estimatedCostUsd - a.estimatedCostUsd
     if (b.turnCount !== a.turnCount) return b.turnCount - a.turnCount
-    return a.member.displayName.localeCompare(b.member.displayName)
+    return (
+      a.member.displayName.localeCompare(b.member.displayName) ||
+      String(a.member.userId).localeCompare(String(b.member.userId))
+    )
   })
 
   let prevScoreKey: string | null = null
@@ -346,75 +325,6 @@ function readDimensionSortScore(
   }
 }
 
-function buildCompanionMaps(modelHarnessBreakdowns: readonly TelemetryBreakdownItem[]): {
-  topHarnessByModel: Map<string, string>
-  topModelByHarness: Map<string, string>
-} {
-  const bestHarnessByModel = new Map<string, { companion: string; totalTokens: number }>()
-  const bestModelByHarness = new Map<string, { companion: string; totalTokens: number }>()
-
-  for (const row of modelHarnessBreakdowns) {
-    const modelKey = row.key.trim()
-    const harnessKey = row.secondaryKey?.trim() ?? ''
-    if (!modelKey || !harnessKey || row.totalTokens <= 0) continue
-
-    const curHarness = bestHarnessByModel.get(modelKey)
-    if (
-      !curHarness ||
-      row.totalTokens > curHarness.totalTokens ||
-      (row.totalTokens === curHarness.totalTokens &&
-        harnessKey.localeCompare(curHarness.companion) < 0)
-    ) {
-      bestHarnessByModel.set(modelKey, { companion: harnessKey, totalTokens: row.totalTokens })
-    }
-
-    const curModel = bestModelByHarness.get(harnessKey)
-    if (
-      !curModel ||
-      row.totalTokens > curModel.totalTokens ||
-      (row.totalTokens === curModel.totalTokens && modelKey.localeCompare(curModel.companion) < 0)
-    ) {
-      bestModelByHarness.set(harnessKey, { companion: modelKey, totalTokens: row.totalTokens })
-    }
-  }
-
-  const topHarnessByModel = new Map<string, string>()
-  for (const [k, v] of bestHarnessByModel.entries()) {
-    topHarnessByModel.set(k, v.companion)
-  }
-
-  const topModelByHarness = new Map<string, string>()
-  for (const [k, v] of bestModelByHarness.entries()) {
-    topModelByHarness.set(k, v.companion)
-  }
-
-  return { topHarnessByModel, topModelByHarness }
-}
-
-function countDistinctMembersByDimension(
-  userDimensionBreakdowns: readonly TelemetryBreakdownItem[],
-  memberUserIds: ReadonlySet<string>
-): Map<string, number> {
-  const membersByDim = new Map<string, Set<string>>()
-  for (const row of userDimensionBreakdowns) {
-    const userKey = row.key
-    const dimKey = row.secondaryKey?.trim() ?? ''
-    if (!dimKey || !memberUserIds.has(userKey) || row.totalTokens <= 0) continue
-    let set = membersByDim.get(dimKey)
-    if (!set) {
-      set = new Set<string>()
-      membersByDim.set(dimKey, set)
-    }
-    set.add(userKey)
-  }
-
-  const counts = new Map<string, number>()
-  for (const [dimKey, set] of membersByDim.entries()) {
-    counts.set(dimKey, set.size)
-  }
-  return counts
-}
-
 /**
  * Pure aggregator building competition-ranked model or harness entries for an organization,
  * including model-attributed USD cost and distinct member count.
@@ -442,7 +352,11 @@ export function buildOrganizationLeaderboardDimensionRankings(options: {
     limit,
   } = options
 
-  const memberCounts = countDistinctMembersByDimension(userDimensionBreakdowns, memberUserIds)
+  const memberCounts = countDistinctOwnersByDimension(
+    dimensionBreakdowns,
+    userDimensionBreakdowns,
+    memberUserIds
+  )
   const needsFallbackCost = dimensionBreakdowns.some((row) => typeof row.totalCostUsd !== 'number')
   const costByHarness =
     dimension === 'harness' && needsFallbackCost
@@ -623,59 +537,19 @@ export default class OrganizationLeaderboardService {
     }
 
     const memberUserIds = members.map((member) => member.userId)
-    const filters: TelemetryFilter = { ownerUserIds: memberUserIds }
-    const userLimit = Math.min(1000, Math.max(members.length, 100))
-    const modelPairLimit = Math.min(10_000, Math.max(members.length * 10, 500))
-    const harnessPairLimit = Math.min(10_000, Math.max(members.length * 5, 200))
-
-    const [
+    const {
       userBreakdowns,
       userModelBreakdowns,
       userHarnessBreakdowns,
       modelBreakdowns,
       harnessBreakdowns,
       modelHarnessBreakdowns,
-    ] = await Promise.all([
-      this.telemetryStore.queryBreakdown({
-        timeRange: window.timeRange,
-        dimension: 'ownerUserId',
-        filters,
-        limit: userLimit,
-      }),
-      this.telemetryStore.queryBreakdown({
-        timeRange: window.timeRange,
-        dimension: 'ownerUserId',
-        secondaryDimension: 'model',
-        filters,
-        limit: modelPairLimit,
-      }),
-      this.telemetryStore.queryBreakdown({
-        timeRange: window.timeRange,
-        dimension: 'ownerUserId',
-        secondaryDimension: 'harness',
-        filters,
-        limit: harnessPairLimit,
-      }),
-      this.telemetryStore.queryBreakdown({
-        timeRange: window.timeRange,
-        dimension: 'model',
-        filters,
-        limit: DIMENSION_BREAKDOWN_LIMIT,
-      }),
-      this.telemetryStore.queryBreakdown({
-        timeRange: window.timeRange,
-        dimension: 'harness',
-        filters,
-        limit: HARNESS_BREAKDOWN_LIMIT,
-      }),
-      this.telemetryStore.queryBreakdown({
-        timeRange: window.timeRange,
-        dimension: 'model',
-        secondaryDimension: 'harness',
-        filters,
-        limit: MODEL_HARNESS_PAIR_LIMIT,
-      }),
-    ])
+    } = await readLeaderboardBreakdowns(
+      this.telemetryStore,
+      window.timeRange,
+      memberUserIds,
+      'organization'
+    )
 
     const {
       summary,
@@ -693,7 +567,8 @@ export default class OrganizationLeaderboardService {
     })
 
     const memberUserIdSet = new Set(members.map((m) => String(m.userId)))
-    const { topHarnessByModel, topModelByHarness } = buildCompanionMaps(modelHarnessBreakdowns)
+    const topHarnessByModel = topCompanions(modelHarnessBreakdowns)
+    const topModelByHarness = topCompanions(modelHarnessBreakdowns, 'secondaryKey')
 
     const modelRankings = buildOrganizationLeaderboardDimensionRankings({
       dimension: 'model',

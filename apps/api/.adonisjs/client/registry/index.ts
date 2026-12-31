@@ -314,6 +314,30 @@ const routes = {
     tokens: [[0,"api"],[0,"v1"],[0,"analytics"],[0,"organizations"],[1,"id"]],
     types: placeholder as Registry['analytics.organization']['types'],
   },
+  'telemetry.labels': {
+    methods: ["POST"],
+    pattern: '/api/v1/telemetry/project-labels',
+    tokens: [[0,"api"],[0,"v1"],[0,"telemetry"],[0,"project-labels"]],
+    types: placeholder as Registry['telemetry.labels']['types'],
+  },
+  'projects.index': {
+    methods: ["GET","HEAD"],
+    pattern: '/api/v1/me/projects',
+    tokens: [[0,"api"],[0,"v1"],[0,"me"],[0,"projects"]],
+    types: placeholder as Registry['projects.index']['types'],
+  },
+  'projects.show': {
+    methods: ["GET","HEAD"],
+    pattern: '/api/v1/me/projects/:projectId',
+    tokens: [[0,"api"],[0,"v1"],[0,"me"],[0,"projects"],[1,"projectId"]],
+    types: placeholder as Registry['projects.show']['types'],
+  },
+  'projects.update': {
+    methods: ["PATCH"],
+    pattern: '/api/v1/me/projects/:projectId',
+    tokens: [[0,"api"],[0,"v1"],[0,"me"],[0,"projects"],[1,"projectId"]],
+    types: placeholder as Registry['projects.update']['types'],
+  },
   'ingest.realtime.store': {
     methods: ["POST"],
     pattern: '/api/v1/ingest/realtime',

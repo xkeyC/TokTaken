@@ -1,6 +1,6 @@
 {
   "name": "@toktaken/shared",
-  "version": "0.3.2",
+  "version": "0.4.0",
   "description": "Shared types and utilities for TokTaken",
   "type": "module",
   "main": "./dist/index.js",
@@ -29,6 +29,7 @@
     "build": "tsc -p tsconfig.json",
     "dev": "tsc -p tsconfig.json --watch",
     "typecheck": "tsc --noEmit -p tsconfig.json",
+    "test": "node --test tests/*.test.mjs",
     "clean": "rm -rf dist"
   },
   "devDependencies": {

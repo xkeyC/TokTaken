@@ -66,6 +66,7 @@ export function useDeleteDeviceMutation() {
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: queryKeys.devices.all }),
         queryClient.invalidateQueries({ queryKey: queryKeys.analytics.all }),
+        queryClient.invalidateQueries({ queryKey: queryKeys.projects.all }),
       ])
     },
   })

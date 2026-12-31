@@ -4,6 +4,7 @@ import type {
   OpenCodeModelRef,
   OpenCodeSessionRecord,
   OpenCodeTokenUsage,
+  OpenCodeToolTiming,
 } from './types.js'
 
 interface SqliteStatementLike {
@@ -42,6 +43,8 @@ export interface OpenCodeSessionWithMessages {
 export interface ReadOpenCodeDbOptions {
   sessionId?: string
   sinceMs?: number
+  onCount?: (total: number) => void
+  onError?: () => void
 }
 
 /**
@@ -52,9 +55,19 @@ export async function readOpenCodeSessions(
   dbPath: string,
   options: ReadOpenCodeDbOptions = {}
 ): Promise<OpenCodeSessionWithMessages[]> {
-  if (!existsSync(dbPath)) return []
+  const results: OpenCodeSessionWithMessages[] = []
+  for await (const row of streamOpenCodeSessions(dbPath, options)) results.push(row)
+  return results
+}
+
+/** Keep only session headers and one session's messages. Iterator return closes the DB. */
+export async function* streamOpenCodeSessions(
+  dbPath: string,
+  options: ReadOpenCodeDbOptions = {}
+): AsyncGenerator<OpenCodeSessionWithMessages> {
+  if (!existsSync(dbPath)) return
   const sqlite = await loadNodeSqlite()
-  if (!sqlite) return []
+  if (!sqlite) return
 
   let db: SqliteDatabaseLike | null = null
   try {
@@ -65,14 +78,15 @@ export async function readOpenCodeSessions(
     const tables = new Set(tableRows.map((row) => row.name))
 
     if (tables.has('session_v2') && tables.has('session_message')) {
-      return readV2Sessions(db, options)
+      return yield* readV2Sessions(db, options)
     }
     if (tables.has('session') && tables.has('message')) {
-      return readV1Sessions(db, tables.has('part'), options)
+      return yield* readV1Sessions(db, tables.has('part'), options)
     }
-    return []
+    return
   } catch {
-    return []
+    options.onError?.()
+    return
   } finally {
     try {
       db?.close()
@@ -82,10 +96,10 @@ export async function readOpenCodeSessions(
   }
 }
 
-function readV2Sessions(
+function* readV2Sessions(
   db: SqliteDatabaseLike,
   options: ReadOpenCodeDbOptions
-): OpenCodeSessionWithMessages[] {
+): Generator<OpenCodeSessionWithMessages> {
   const whereClauses: string[] = []
   const params: unknown[] = []
   if (options.sessionId) {
@@ -120,8 +134,9 @@ function readV2Sessions(
      FROM session_message WHERE session_id = ? ORDER BY seq ASC`
   )
 
-  const out: OpenCodeSessionWithMessages[] = []
+  options.onCount?.(sessionRows.length)
   for (const row of sessionRows) {
+    const timeIdle = readTimestamp(row.time_idle)
     const parsedModel = row.model ? parseModelJson(row.model) : undefined
     const session: OpenCodeSessionRecord = {
       id: row.id,
@@ -132,7 +147,7 @@ function readV2Sessions(
       ...(parsedModel ? { model: parsedModel } : {}),
       ...(typeof row.time_created === 'number' ? { timeCreated: row.time_created } : {}),
       ...(typeof row.time_updated === 'number' ? { timeUpdated: row.time_updated } : {}),
-      ...(typeof row.time_idle === 'number' ? { timeIdle: row.time_idle } : {}),
+      ...(timeIdle !== undefined ? { timeIdle } : {}),
       ...(row.idle_outcome ? { idleOutcome: row.idle_outcome } : {}),
     }
 
@@ -151,9 +166,7 @@ function readV2Sessions(
       const parsed = safeJsonParse(mrow.data)
       const timeObj = isRecord(parsed?.time) ? parsed.time : undefined
       const modelObj = isRecord(parsed?.model) ? (parsed.model as OpenCodeModelRef) : undefined
-      const tokensObj = isRecord(parsed?.tokens)
-        ? (parsed.tokens as OpenCodeTokenUsage)
-        : undefined
+      const tokensObj = isRecord(parsed?.tokens) ? (parsed.tokens as OpenCodeTokenUsage) : undefined
       const errorObj = isRecord(parsed?.error)
         ? {
             ...(typeof parsed.error.type === 'string' ? { type: parsed.error.type } : {}),
@@ -161,15 +174,16 @@ function readV2Sessions(
           }
         : undefined
 
-      const timeCreated =
-        readNumber(timeObj?.created) ?? readNumber(mrow.time_created)
-      const timeCompleted = readNumber(timeObj?.completed)
-      const timeStreamed = readNumber(timeObj?.streamed)
+      const timeCreated = readTimestamp(timeObj?.created) ?? readTimestamp(mrow.time_created)
+      const timeCompleted = readTimestamp(timeObj?.completed)
+      const timeStreamed = readTimestamp(timeObj?.streamed)
+      const tools = Array.isArray(parsed?.parts) ? parsed.parts.flatMap(readToolTiming) : []
 
       messages.push({
         id: mrow.id,
         sessionId: mrow.session_id,
         type: mrow.type,
+        ...(tools.length ? { tools } : {}),
         seq: mrow.seq,
         ...(timeCreated !== undefined ? { timeCreated } : {}),
         ...(timeCompleted !== undefined ? { timeCompleted } : {}),
@@ -188,17 +202,15 @@ function readV2Sessions(
       })
     }
 
-    out.push({ session, messages })
+    yield { session, messages }
   }
-
-  return out
 }
 
-function readV1Sessions(
+function* readV1Sessions(
   db: SqliteDatabaseLike,
   hasPartTable: boolean,
   options: ReadOpenCodeDbOptions
-): OpenCodeSessionWithMessages[] {
+): Generator<OpenCodeSessionWithMessages> {
   const whereClauses: string[] = []
   const params: unknown[] = []
   if (options.sessionId) {
@@ -232,7 +244,7 @@ function readV1Sessions(
     ? db.prepare(`SELECT message_id, data FROM part WHERE session_id = ? ORDER BY time_created ASC`)
     : null
 
-  const out: OpenCodeSessionWithMessages[] = []
+  options.onCount?.(sessionRows.length)
   for (const row of sessionRows) {
     const session: OpenCodeSessionRecord = {
       id: row.id,
@@ -243,11 +255,17 @@ function readV1Sessions(
       ...(typeof row.time_updated === 'number' ? { timeUpdated: row.time_updated } : {}),
     }
 
+    const toolsByMessage = new Map<string, OpenCodeToolTiming[]>()
     const partTokensByMessage = new Map<string, OpenCodeTokenUsage>()
     if (partStmt) {
       const partRows = partStmt.all(row.id) as Array<{ message_id: string; data: string }>
       for (const prow of partRows) {
         const parsed = safeJsonParse(prow.data)
+        if (parsed?.type === 'tool') {
+          const tools = toolsByMessage.get(prow.message_id) ?? []
+          tools.push(...readToolTiming(parsed))
+          toolsByMessage.set(prow.message_id, tools)
+        }
         if (parsed?.type !== 'step-finish' || !isRecord(parsed.tokens)) continue
         const existing = partTokensByMessage.get(prow.message_id)
         partTokensByMessage.set(
@@ -285,13 +303,17 @@ function readV1Sessions(
       const tokens = isRecord(parsed?.tokens)
         ? (parsed.tokens as OpenCodeTokenUsage)
         : partTokensByMessage.get(mrow.id)
-      const timeCreated = readNumber(timeObj?.created) ?? readNumber(mrow.time_created)
-      const timeCompleted = readNumber(timeObj?.completed)
+      const timeCreated = readTimestamp(timeObj?.created) ?? readTimestamp(mrow.time_created)
+      const timeCompleted = readTimestamp(timeObj?.completed)
+      const timeStreamed = readTimestamp(timeObj?.streamed)
+      const tools = toolsByMessage.get(mrow.id)
 
       messages.push({
         id: mrow.id,
         sessionId: mrow.session_id,
         type: role,
+        ...(tools?.length ? { tools } : {}),
+        ...(timeStreamed !== undefined ? { timeStreamed } : {}),
         seq: idx + 1,
         ...(timeCreated !== undefined ? { timeCreated } : {}),
         ...(timeCompleted !== undefined ? { timeCompleted } : {}),
@@ -323,10 +345,18 @@ function readV1Sessions(
       })
     }
 
-    out.push({ session, messages })
+    yield { session, messages }
   }
+}
 
-  return out
+function readToolTiming(part: unknown): OpenCodeToolTiming[] {
+  if (!isRecord(part) || part.type !== 'tool' || !isRecord(part.state)) return []
+  const time = part.state.time
+  if (!isRecord(time) || typeof part.callID !== 'string' || typeof part.tool !== 'string') return []
+  const start = readTimestamp(time.start)
+  const end = readTimestamp(time.end)
+  if (start === undefined) return []
+  return [{ id: part.callID, name: part.tool, start, ...(end !== undefined ? { end } : {}) }]
 }
 
 function sumOpenCodeTokens(
@@ -369,6 +399,11 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value)
 }
 
-function readNumber(value: unknown): number | undefined {
-  return typeof value === 'number' && Number.isFinite(value) ? value : undefined
+function readTimestamp(value: unknown): number | undefined {
+  return typeof value === 'number' &&
+    Number.isSafeInteger(value) &&
+    value > 0 &&
+    value < 253402300800000
+    ? value
+    : undefined
 }

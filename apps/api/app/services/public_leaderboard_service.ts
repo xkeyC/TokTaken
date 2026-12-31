@@ -8,18 +8,19 @@ import type {
   PublicLeaderboardSortBy,
   PublicLeaderboardSummary,
   TelemetryBreakdownItem,
-  TelemetryFilter,
 } from '@toktaken/shared'
 import UserRepository from '#repositories/user_repository'
+import {
+  topCompanions,
+  countDistinctOwnersByDimension,
+  readLeaderboardBreakdowns,
+} from '#services/leaderboard_breakdowns'
 import { resolveOverviewTrendWindow } from '#services/overview_trend_windows'
 import PublicProfileIdCodec from '#services/public_profile_id_codec'
 import { TelemetryStoreContract } from '#telemetry/contracts/telemetry_store_contract'
 
 const DEFAULT_LEADERBOARD_LIMIT = 50
 const MAX_LEADERBOARD_LIMIT = 100
-const DIMENSION_BREAKDOWN_LIMIT = 200
-const HARNESS_BREAKDOWN_LIMIT = 100
-const MODEL_HARNESS_PAIR_LIMIT = 1_000
 /** Minimum input + cacheRead tokens required to be prioritized on the cacheHitRate board. */
 export const CACHE_HIT_RATE_MIN_ELIGIBLE_TOKENS = 50_000
 export const STACKED_SERIES_TOP_COUNT = 8
@@ -50,31 +51,6 @@ function clampedRate(numerator: number, denominator: number): number {
     return 0
   }
   return Math.min(1, Math.max(0, numerator / denominator))
-}
-
-function pickTopSecondaryByUser(rows: readonly TelemetryBreakdownItem[]): Map<string, string> {
-  const bestByUser = new Map<string, { secondaryKey: string; totalTokens: number }>()
-  for (const row of rows) {
-    const userKey = row.key
-    const secondaryKey = row.secondaryKey?.trim()
-    if (!userKey || !secondaryKey || row.totalTokens <= 0) continue
-
-    const existing = bestByUser.get(userKey)
-    if (
-      !existing ||
-      row.totalTokens > existing.totalTokens ||
-      (row.totalTokens === existing.totalTokens &&
-        secondaryKey.localeCompare(existing.secondaryKey) < 0)
-    ) {
-      bestByUser.set(userKey, { secondaryKey, totalTokens: row.totalTokens })
-    }
-  }
-
-  const result = new Map<string, string>()
-  for (const [userKey, entry] of bestByUser.entries()) {
-    result.set(userKey, entry.secondaryKey)
-  }
-  return result
 }
 
 interface ScoredCandidate {
@@ -130,8 +106,8 @@ export function buildPublicLeaderboardData(options: {
     userByIdKey.set(String(user.id), user)
   }
 
-  const topModelByUser = pickTopSecondaryByUser(userModelBreakdowns)
-  const topHarnessByUser = pickTopSecondaryByUser(userHarnessBreakdowns)
+  const topModelByUser = topCompanions(userModelBreakdowns)
+  const topHarnessByUser = topCompanions(userHarnessBreakdowns)
 
   const candidates: ScoredCandidate[] = []
   let sumTotalTokens = 0
@@ -271,75 +247,6 @@ function readDimensionSortScore(
   }
 }
 
-function buildCompanionMaps(modelHarnessBreakdowns: readonly TelemetryBreakdownItem[]): {
-  topHarnessByModel: Map<string, string>
-  topModelByHarness: Map<string, string>
-} {
-  const bestHarnessByModel = new Map<string, { companion: string; totalTokens: number }>()
-  const bestModelByHarness = new Map<string, { companion: string; totalTokens: number }>()
-
-  for (const row of modelHarnessBreakdowns) {
-    const modelKey = row.key.trim()
-    const harnessKey = row.secondaryKey?.trim() ?? ''
-    if (!modelKey || !harnessKey || row.totalTokens <= 0) continue
-
-    const curHarness = bestHarnessByModel.get(modelKey)
-    if (
-      !curHarness ||
-      row.totalTokens > curHarness.totalTokens ||
-      (row.totalTokens === curHarness.totalTokens &&
-        harnessKey.localeCompare(curHarness.companion) < 0)
-    ) {
-      bestHarnessByModel.set(modelKey, { companion: harnessKey, totalTokens: row.totalTokens })
-    }
-
-    const curModel = bestModelByHarness.get(harnessKey)
-    if (
-      !curModel ||
-      row.totalTokens > curModel.totalTokens ||
-      (row.totalTokens === curModel.totalTokens && modelKey.localeCompare(curModel.companion) < 0)
-    ) {
-      bestModelByHarness.set(harnessKey, { companion: modelKey, totalTokens: row.totalTokens })
-    }
-  }
-
-  const topHarnessByModel = new Map<string, string>()
-  for (const [k, v] of bestHarnessByModel.entries()) {
-    topHarnessByModel.set(k, v.companion)
-  }
-
-  const topModelByHarness = new Map<string, string>()
-  for (const [k, v] of bestModelByHarness.entries()) {
-    topModelByHarness.set(k, v.companion)
-  }
-
-  return { topHarnessByModel, topModelByHarness }
-}
-
-function countDistinctPublicDevelopersByDimension(
-  userDimensionBreakdowns: readonly TelemetryBreakdownItem[],
-  publicUserIds: ReadonlySet<string>
-): Map<string, number> {
-  const developersByDim = new Map<string, Set<string>>()
-  for (const row of userDimensionBreakdowns) {
-    const userKey = row.key
-    const dimKey = row.secondaryKey?.trim() ?? ''
-    if (!dimKey || !publicUserIds.has(userKey) || row.totalTokens <= 0) continue
-    let set = developersByDim.get(dimKey)
-    if (!set) {
-      set = new Set<string>()
-      developersByDim.set(dimKey, set)
-    }
-    set.add(userKey)
-  }
-
-  const counts = new Map<string, number>()
-  for (const [dimKey, set] of developersByDim.entries()) {
-    counts.set(dimKey, set.size)
-  }
-  return counts
-}
-
 /**
  * Pure aggregator building competition-ranked model or harness entries
  * from storage-agnostic breakdown rows.
@@ -361,7 +268,11 @@ export function buildPublicLeaderboardDimensionRankings(options: {
     limit,
   } = options
 
-  const devCounts = countDistinctPublicDevelopersByDimension(userDimensionBreakdowns, publicUserIds)
+  const devCounts = countDistinctOwnersByDimension(
+    dimensionBreakdowns,
+    userDimensionBreakdowns,
+    publicUserIds
+  )
   const candidates: DimensionCandidate[] = []
   let sumTotalTokens = 0
 
@@ -501,59 +412,19 @@ export default class PublicLeaderboardService {
     }
 
     const ownerUserIds = publicUsers.map((u) => u.id)
-    const filters: TelemetryFilter = { ownerUserIds }
-    const userLimit = Math.min(1000, Math.max(publicUsers.length, 100))
-    const modelPairLimit = Math.min(10_000, Math.max(publicUsers.length * 10, 500))
-    const harnessPairLimit = Math.min(10_000, Math.max(publicUsers.length * 5, 200))
-
-    const [
+    const {
       userBreakdowns,
       userModelBreakdowns,
       userHarnessBreakdowns,
       modelBreakdowns,
       harnessBreakdowns,
       modelHarnessBreakdowns,
-    ] = await Promise.all([
-      this.telemetryStore.queryBreakdown({
-        timeRange: window.timeRange,
-        dimension: 'ownerUserId',
-        filters,
-        limit: userLimit,
-      }),
-      this.telemetryStore.queryBreakdown({
-        timeRange: window.timeRange,
-        dimension: 'ownerUserId',
-        secondaryDimension: 'model',
-        filters,
-        limit: modelPairLimit,
-      }),
-      this.telemetryStore.queryBreakdown({
-        timeRange: window.timeRange,
-        dimension: 'ownerUserId',
-        secondaryDimension: 'harness',
-        filters,
-        limit: harnessPairLimit,
-      }),
-      this.telemetryStore.queryBreakdown({
-        timeRange: window.timeRange,
-        dimension: 'model',
-        filters,
-        limit: DIMENSION_BREAKDOWN_LIMIT,
-      }),
-      this.telemetryStore.queryBreakdown({
-        timeRange: window.timeRange,
-        dimension: 'harness',
-        filters,
-        limit: HARNESS_BREAKDOWN_LIMIT,
-      }),
-      this.telemetryStore.queryBreakdown({
-        timeRange: window.timeRange,
-        dimension: 'model',
-        secondaryDimension: 'harness',
-        filters,
-        limit: MODEL_HARNESS_PAIR_LIMIT,
-      }),
-    ])
+    } = await readLeaderboardBreakdowns(
+      this.telemetryStore,
+      window.timeRange,
+      ownerUserIds,
+      'public'
+    )
 
     const { summary, entries } = buildPublicLeaderboardData({
       publicUsers,
@@ -565,7 +436,8 @@ export default class PublicLeaderboardService {
     })
 
     const publicUserIds = new Set(publicUsers.map((u) => String(u.id)))
-    const { topHarnessByModel, topModelByHarness } = buildCompanionMaps(modelHarnessBreakdowns)
+    const topHarnessByModel = topCompanions(modelHarnessBreakdowns)
+    const topModelByHarness = topCompanions(modelHarnessBreakdowns, 'secondaryKey')
 
     const modelRankings = buildPublicLeaderboardDimensionRankings({
       dimensionBreakdowns: modelBreakdowns,

@@ -4,8 +4,10 @@ import type {
   OAuthProviderName,
 } from '@toktaken/shared'
 import { useMutation, useQueryClient } from '@tanstack/vue-query'
+import { clearAccountSessionCaches } from '~/lib/personal-project-isolation'
 import { queryKeys } from '~/lib/query-keys'
 import { authService, DEFAULT_AUTH_PROVIDERS } from '~/services/auth.service'
+import { getRealtimeTelemetryWsManager } from '~/services/realtime-ws.service'
 
 export interface CompleteOAuthCallbackVariables {
   provider: OAuthProviderName
@@ -14,6 +16,7 @@ export interface CompleteOAuthCallbackVariables {
 
 export function useOAuthCallbackMutation() {
   const queryClient = useQueryClient()
+  const runtimeConfig = useRuntimeConfig()
   const scopeHeaderState = useState<string | null>('toktaken-workspace-scope', () => null)
 
   return useMutation({
@@ -21,6 +24,13 @@ export function useOAuthCallbackMutation() {
       authService.completeOAuthCallback(provider, payload, scopeHeaderState.value ?? undefined),
     onSuccess: (result) => {
       const previous = queryClient.getQueryData<AuthSessionResponse>(queryKeys.auth.session())
+      if (previous?.user?.id !== result.user.id) {
+        const wsManager = import.meta.client
+          ? getRealtimeTelemetryWsManager(runtimeConfig.public.apiBaseUrl)
+          : null
+        clearAccountSessionCaches(queryClient, wsManager)
+      }
+
       const nextSession: AuthSessionResponse = {
         authenticated: true,
         user: result.user,

@@ -183,5 +183,25 @@ test.group('ModelPricingService', () => {
     })
     assert.equal(deepseekNano.costNanoUsd, 690_000_000)
     assert.equal(deepseekNano.cacheSavingsNanoUsd, 410_000_000)
+
+    // Large token volumes compute via BigInt without precision drift and clamp cleanly to MAX_SAFE_INTEGER
+    const hugeNano = service.estimateUsageCostNano('claude-opus-4', {
+      inputTokens: 10_000_000_000,
+      outputTokens: 10_000_000_000,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+    })
+    // 10B * 15,000 + 10B * 75,000 = 900,000,000,000,000 (< MAX_SAFE_INTEGER, exact!)
+    assert.equal(hugeNano.costNanoUsd, 900_000_000_000_000)
+    assert.isTrue(Number.isSafeInteger(hugeNano.costNanoUsd))
+
+    const clampedNano = service.estimateUsageCostNano('claude-opus-4', {
+      inputTokens: 0,
+      outputTokens: 500_000_000_000,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+    })
+    assert.equal(clampedNano.costNanoUsd, Number.MAX_SAFE_INTEGER)
+    assert.isTrue(Number.isSafeInteger(clampedNano.costNanoUsd))
   })
 })

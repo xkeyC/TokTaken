@@ -1,0 +1,32 @@
+{
+  "id": "toktaken-telemetry",
+  "name": "TokTaken Telemetry",
+  "description": "Real-time token, cost, and active-duration telemetry for TokTaken",
+  "version": "0.4.0",
+  "activation": {
+    "onStartup": true
+  },
+  "contracts": {
+    "conversationAccess": ["read"]
+  },
+  "configSchema": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "delegatedHarnessMode": {
+        "type": "string",
+        "enum": ["auto", "skip", "include"]
+      },
+      "coalesceMs": {
+        "type": "integer",
+        "minimum": 50,
+        "maximum": 10000
+      },
+      "llmOutputGraceMs": {
+        "type": "integer",
+        "minimum": 50,
+        "maximum": 10000
+      }
+    }
+  }
+}

@@ -1,5 +1,6 @@
 import { randomBytes } from 'node:crypto'
 import { inject } from '@adonisjs/core'
+import emitter from '@adonisjs/core/services/emitter'
 import type {
   CreateOrganizationRequest,
   CreateOrganizationResponse,
@@ -23,6 +24,12 @@ import OrganizationRepository from '#repositories/organization_repository'
 
 const MAX_SLUG_BASE_LENGTH = 38
 const MAX_SLUG_GENERATION_ATTEMPTS = 8
+
+declare module '@adonisjs/core/types' {
+  interface EventsList {
+    'organization:memberRemoved': { organizationId: number; userId: number }
+  }
+}
 
 @inject()
 export default class OrganizationService {
@@ -189,6 +196,7 @@ export default class OrganizationService {
     }
 
     await this.organizationRepository.removeMember(organizationId, targetUserId)
+    await emitter.emit('organization:memberRemoved', { organizationId, userId: targetUserId })
 
     return {
       organizationId,
@@ -260,6 +268,7 @@ export default class OrganizationService {
     }
 
     await this.organizationRepository.removeMember(organizationId, actorUserId)
+    await emitter.emit('organization:memberRemoved', { organizationId, userId: actorUserId })
 
     return {
       organizationId,

@@ -1,3 +1,4 @@
+import { wire, type TurnFixture, uuid } from '#tests/helpers/wire'
 import { randomUUID } from 'node:crypto'
 import ace from '@adonisjs/core/services/ace'
 import app from '@adonisjs/core/services/app'
@@ -95,17 +96,18 @@ test.group('PostgreSQL 1h/1d Dual-Cluster Rollups & Dirty-Bucket Engine (functio
   }) => {
     const sessionId = `sess-dirty-${suffix}`
     // Cross-hour turn: request 0 finishes in 09:00Z bucket, request 1 and turn end in 10:00Z bucket
-    const crossHourTurn: TelemetryTurnIngestInput = {
-      sessionId,
-      turnId: 'turn-cross-hour-1',
+    const crossHourTurn: TurnFixture = {
+      identityVersion: 2 as const,
+      sessionId: wire(sessionId),
+      turnId: wire('turn-cross-hour-1'),
       harness: 'claude-code',
-      projectKey: 'toktaken',
+      projectId: wire('toktaken'),
       startedAt: '2026-11-10T09:59:50.000Z',
       endedAt: '2026-11-10T10:00:05.000Z',
       durationMs: 15_000,
       requests: [
         {
-          requestId: 'req-09',
+          requestId: wire('req-09'),
           sequence: 0,
           provider: 'anthropic',
           model: 'claude-sonnet-4-6',
@@ -115,7 +117,7 @@ test.group('PostgreSQL 1h/1d Dual-Cluster Rollups & Dirty-Bucket Engine (functio
           usage: { inputTokens: 1_000, outputTokens: 500 },
         },
         {
-          requestId: 'req-10',
+          requestId: wire('req-10'),
           sequence: 1,
           provider: 'anthropic',
           model: 'claude-sonnet-4-6',
@@ -226,15 +228,16 @@ test.group('PostgreSQL 1h/1d Dual-Cluster Rollups & Dirty-Bucket Engine (functio
       .post('/api/v1/ingest/turns')
       .header('Authorization', `Bearer ${deviceB1Key}`)
       .json({
-        sessionId: `sess-b-${suffix}`,
-        turnId: 'turn-b-hot',
+        identityVersion: 2 as const,
+        sessionId: wire(`sess-b-${suffix}`),
+        turnId: wire('turn-b-hot'),
         harness: 'codex',
         startedAt: hotNowIso,
         endedAt: hotNowIso,
         durationMs: 3_000,
         requests: [
           {
-            requestId: 'req-b-1',
+            requestId: wire('req-b-1'),
             model: 'gpt-5',
             type: 'main',
             startedAt: hotNowIso,
@@ -265,15 +268,16 @@ test.group('PostgreSQL 1h/1d Dual-Cluster Rollups & Dirty-Bucket Engine (functio
       .json({
         turns: [
           {
-            sessionId: `sess-cold-${suffix}`,
-            turnId: 'turn-cold-1',
+            identityVersion: 2 as const,
+            sessionId: wire(`sess-cold-${suffix}`),
+            turnId: wire('turn-cold-1'),
             harness: 'claude-code',
             startedAt: new Date(coldHourStartMs + 60_000).toISOString(),
             endedAt: new Date(coldHourStartMs + 65_000).toISOString(),
             durationMs: 5_000,
             requests: [
               {
-                requestId: 'req-c1',
+                requestId: wire('req-c1'),
                 model: 'claude-sonnet-4-6',
                 type: 'main',
                 startedAt: new Date(coldHourStartMs + 60_000).toISOString(),
@@ -283,15 +287,16 @@ test.group('PostgreSQL 1h/1d Dual-Cluster Rollups & Dirty-Bucket Engine (functio
             ],
           },
           {
-            sessionId: `sess-cold-${suffix}`,
-            turnId: 'turn-cold-2',
+            identityVersion: 2 as const,
+            sessionId: wire(`sess-cold-${suffix}`),
+            turnId: wire('turn-cold-2'),
             harness: 'claude-code',
             startedAt: new Date(coldHourStartMs + 120_000).toISOString(),
             endedAt: new Date(coldHourStartMs + 126_000).toISOString(),
             durationMs: 6_000,
             requests: [
               {
-                requestId: 'req-c2',
+                requestId: wire('req-c2'),
                 model: 'claude-sonnet-4-6',
                 type: 'main',
                 startedAt: new Date(coldHourStartMs + 120_000).toISOString(),
@@ -301,15 +306,16 @@ test.group('PostgreSQL 1h/1d Dual-Cluster Rollups & Dirty-Bucket Engine (functio
             ],
           },
           {
-            sessionId: `sess-cold-${suffix}`,
-            turnId: 'turn-cold-3',
+            identityVersion: 2 as const,
+            sessionId: wire(`sess-cold-${suffix}`),
+            turnId: wire('turn-cold-3'),
             harness: 'claude-code',
             startedAt: new Date(Date.parse(nextColdHourIso) + 30_000).toISOString(),
             endedAt: new Date(Date.parse(nextColdHourIso) + 34_000).toISOString(),
             durationMs: 4_000,
             requests: [
               {
-                requestId: 'req-c3',
+                requestId: wire('req-c3'),
                 model: 'claude-sonnet-4-6',
                 type: 'main',
                 startedAt: new Date(Date.parse(nextColdHourIso) + 30_000).toISOString(),
@@ -381,20 +387,21 @@ test.group('PostgreSQL 1h/1d Dual-Cluster Rollups & Dirty-Bucket Engine (functio
     assert,
   }) => {
     const sessionId = `sess-math-${suffix}`
-    const turns: TelemetryTurnIngestInput[] = [
+    const turns: TurnFixture[] = [
       // Turn 1: 12s duration, 2 requests calling claude-sonnet-4-6 with DIFFERENT reasoning efforts ('high' & 'low')
       {
-        sessionId,
-        turnId: 'turn-math-1',
+        identityVersion: 2 as const,
+        sessionId: wire(sessionId),
+        turnId: wire('turn-math-1'),
         harness: 'claude-code',
-        projectKey: 'toktaken-core',
+        projectId: wire('toktaken-core'),
         status: 'completed',
         startedAt: '2026-11-15T10:09:48.000Z',
         endedAt: '2026-11-15T10:10:00.000Z',
         durationMs: 12_000,
         requests: [
           {
-            requestId: 'm1-req-1',
+            requestId: wire('m1-req-1'),
             sequence: 0,
             provider: 'anthropic',
             model: 'claude-sonnet-4-6',
@@ -413,7 +420,7 @@ test.group('PostgreSQL 1h/1d Dual-Cluster Rollups & Dirty-Bucket Engine (functio
             },
           },
           {
-            requestId: 'm1-req-2',
+            requestId: wire('m1-req-2'),
             sequence: 1,
             provider: 'anthropic',
             model: 'claude-sonnet-4-6',
@@ -435,17 +442,18 @@ test.group('PostgreSQL 1h/1d Dual-Cluster Rollups & Dirty-Bucket Engine (functio
       },
       // Turn 2: durationMs = 0 (unreliable historical backfill) -> tokens/cost counted, excluded from valid_*_count!
       {
-        sessionId,
-        turnId: 'turn-math-2',
+        identityVersion: 2 as const,
+        sessionId: wire(sessionId),
+        turnId: wire('turn-math-2'),
         harness: 'claude-code',
-        projectKey: 'toktaken-core',
+        projectId: wire('toktaken-core'),
         status: 'completed',
         startedAt: '2026-11-15T10:25:00.000Z',
         endedAt: '2026-11-15T10:25:00.000Z',
         durationMs: 0,
         requests: [
           {
-            requestId: 'm2-req-1',
+            requestId: wire('m2-req-1'),
             sequence: 0,
             provider: 'anthropic',
             model: 'claude-sonnet-4-6',
@@ -467,17 +475,18 @@ test.group('PostgreSQL 1h/1d Dual-Cluster Rollups & Dirty-Bucket Engine (functio
       },
       // Turn 3: durationMs = 3_600_000 (1 hour outlier) -> raw = 3_600_000, capped_30m = 1_800_000!
       {
-        sessionId,
-        turnId: 'turn-math-3',
+        identityVersion: 2 as const,
+        sessionId: wire(sessionId),
+        turnId: wire('turn-math-3'),
         harness: 'claude-code',
-        projectKey: 'toktaken-core',
+        projectId: wire('toktaken-core'),
         status: 'completed',
         startedAt: '2026-11-15T09:50:00.000Z',
         endedAt: '2026-11-15T10:50:00.000Z',
         durationMs: 3_600_000,
         requests: [
           {
-            requestId: 'm3-req-1',
+            requestId: wire('m3-req-1'),
             sequence: 0,
             provider: 'anthropic',
             model: 'claude-opus-4-6',
@@ -513,7 +522,8 @@ test.group('PostgreSQL 1h/1d Dual-Cluster Rollups & Dirty-Bucket Engine (functio
       const rows = await db.from(table).where('owner_user_id', userA.id)
       assert.lengthOf(rows, 1)
       const row = rows[0]
-      assert.equal(row.project_key_norm, 'toktaken-core')
+      assert.isTrue(row.has_project)
+      assert.equal(row.project_id_norm, uuid('toktaken-core'))
       assert.equal(row.harness, 'claude-code')
       assert.equal(row.status, 'completed')
       assert.equal(Number(row.turn_count), 3)
@@ -621,15 +631,16 @@ test.group('PostgreSQL 1h/1d Dual-Cluster Rollups & Dirty-Bucket Engine (functio
       .post('/api/v1/ingest/turns')
       .header('Authorization', `Bearer ${deviceA1Key}`)
       .json({
-        sessionId: `sess-del-a1-${suffix}`,
-        turnId: 'turn-del-a1',
+        identityVersion: 2 as const,
+        sessionId: wire(`sess-del-a1-${suffix}`),
+        turnId: wire('turn-del-a1'),
         harness: 'claude-code',
         startedAt: '2026-11-20T14:14:50.000Z',
         endedAt: endedAtIso,
         durationMs: 10_000,
         requests: [
           {
-            requestId: 'req-del-a1',
+            requestId: wire('req-del-a1'),
             model: 'claude-sonnet-4-6',
             type: 'main',
             startedAt: '2026-11-20T14:14:50.000Z',
@@ -645,15 +656,16 @@ test.group('PostgreSQL 1h/1d Dual-Cluster Rollups & Dirty-Bucket Engine (functio
       .post('/api/v1/ingest/turns')
       .header('Authorization', `Bearer ${deviceA2Key}`)
       .json({
-        sessionId: `sess-del-a2-${suffix}`,
-        turnId: 'turn-del-a2',
+        identityVersion: 2 as const,
+        sessionId: wire(`sess-del-a2-${suffix}`),
+        turnId: wire('turn-del-a2'),
         harness: 'claude-code',
         startedAt: '2026-11-20T14:14:55.000Z',
         endedAt: endedAtIso,
         durationMs: 5_000,
         requests: [
           {
-            requestId: 'req-del-a2',
+            requestId: wire('req-del-a2'),
             model: 'claude-opus-4-6',
             type: 'main',
             startedAt: '2026-11-20T14:14:55.000Z',
@@ -733,15 +745,16 @@ test.group('PostgreSQL 1h/1d Dual-Cluster Rollups & Dirty-Bucket Engine (functio
       .post('/api/v1/ingest/turns')
       .header('Authorization', `Bearer ${deviceA1Key}`)
       .json({
-        sessionId,
-        turnId: 'turn-reprice-1',
+        identityVersion: 2 as const,
+        sessionId: wire(sessionId),
+        turnId: wire('turn-reprice-1'),
         harness: 'claude-code',
         startedAt: '2026-11-22T16:00:00.000Z',
         endedAt: '2026-11-22T16:00:10.000Z',
         durationMs: 10_000,
         requests: [
           {
-            requestId: 'rep-sonnet',
+            requestId: wire('rep-sonnet'),
             sequence: 0,
             provider: 'anthropic',
             model: 'claude-sonnet-4-6',
@@ -756,7 +769,7 @@ test.group('PostgreSQL 1h/1d Dual-Cluster Rollups & Dirty-Bucket Engine (functio
             },
           },
           {
-            requestId: 'rep-haiku',
+            requestId: wire('rep-haiku'),
             sequence: 1,
             provider: 'anthropic',
             model: 'claude-haiku-4-5',
@@ -796,14 +809,14 @@ test.group('PostgreSQL 1h/1d Dual-Cluster Rollups & Dirty-Bucket Engine (functio
     await db
       .from('telemetry_requests')
       .where('device_id', deviceA1Id)
-      .where('session_id', sessionId)
-      .where('request_id', 'rep-sonnet')
+      .where('session_id', uuid(sessionId))
+      .where('request_id', uuid('rep-sonnet'))
       .update({ cost_nano_usd: 0, cache_savings_nano_usd: 0 })
     await db
       .from('telemetry_turns')
       .where('device_id', deviceA1Id)
-      .where('session_id', sessionId)
-      .where('turn_id', 'turn-reprice-1')
+      .where('session_id', uuid(sessionId))
+      .where('turn_id', uuid('turn-reprice-1'))
       .update({
         cost_nano_usd: expectedHaiku.costNanoUsd,
         cache_savings_nano_usd: 0,
@@ -834,8 +847,8 @@ test.group('PostgreSQL 1h/1d Dual-Cluster Rollups & Dirty-Bucket Engine (functio
     const repricedReq = await db
       .from('telemetry_requests')
       .where('device_id', deviceA1Id)
-      .where('session_id', sessionId)
-      .where('request_id', 'rep-sonnet')
+      .where('session_id', uuid(sessionId))
+      .where('request_id', uuid('rep-sonnet'))
       .first()
     assert.equal(Number(repricedReq.cost_nano_usd), expectedSonnet.costNanoUsd)
     assert.equal(Number(repricedReq.cache_savings_nano_usd), expectedSonnet.cacheSavingsNanoUsd)
@@ -843,8 +856,8 @@ test.group('PostgreSQL 1h/1d Dual-Cluster Rollups & Dirty-Bucket Engine (functio
     const repricedTurn = await db
       .from('telemetry_turns')
       .where('device_id', deviceA1Id)
-      .where('session_id', sessionId)
-      .where('turn_id', 'turn-reprice-1')
+      .where('session_id', uuid(sessionId))
+      .where('turn_id', uuid('turn-reprice-1'))
       .first()
     assert.equal(Number(repricedTurn.cost_nano_usd), expectedTotalCost)
     assert.equal(Number(repricedTurn.cache_savings_nano_usd), expectedTotalSavings)

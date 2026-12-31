@@ -29,6 +29,9 @@ export interface PiUsage {
 
 export interface PiMessagePayload {
   role?: string
+  content?: Array<{ type?: string; id?: string; name?: string }> | string
+  toolCallId?: string
+  toolName?: string
   api?: string
   provider?: string
   model?: string

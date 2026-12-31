@@ -5,26 +5,29 @@ import os from 'node:os'
 import path from 'node:path'
 import { promisify } from 'node:util'
 import {
+  collectSessionBatches,
   evaluatePluginVersionStatus,
   extractPluginVersionFromContent,
-  identifyHookRuntime,
   formatPluginVersionDetail,
+  identifyHookRuntime,
+  orderedMap,
   resolvePackageVersion,
   resolvePluginVersion,
-  type CursorStoreLike,
+  sessionBatch,
   type HarnessAdapter,
   type HarnessHookContext,
   type HarnessHookOutput,
   type HarnessInstallOptions,
   type HarnessInstallResult,
+  type HarnessSessionBatch,
   type HarnessStatusInfo,
   type HarnessStatusOptions,
+  type HarnessSyncDeps,
   type HarnessSyncOptions,
   type HarnessSyncOutput,
   type HarnessUninstallResult,
-  type ReporterLogger,
   type SessionCursor,
-} from '@toktaken/harness-core'
+} from '@toktaken/harness-core/hook'
 import type { TelemetryTurnIngestInput } from '@toktaken/shared'
 import { buildPiExtensionSource } from './extension.js'
 import {
@@ -42,8 +45,6 @@ import {
 
 const execFileAsync = promisify(execFile)
 const ADAPTER_PLUGIN_VERSION = resolvePackageVersion(import.meta.url)
-/** During offline sync, a session untouched for this long is treated as settled. */
-const IDLE_FINALIZE_MS = 10 * 60_000
 
 export interface PiAdapterOptions {
   homeDir?: string
@@ -60,6 +61,7 @@ export interface PiAdapterOptions {
  */
 export class PiHarnessAdapter implements HarnessAdapter {
   readonly id = PI_HARNESS_ID
+  readonly aliases = ['pi-coding-agent'] as const
   readonly displayName = 'Pi'
   readonly description = 'Pi coding agent (auto-discovered agent_end / session_shutdown extension)'
   readonly supportedEvents = PI_HOOK_EVENTS
@@ -269,19 +271,24 @@ export class PiHarnessAdapter implements HarnessAdapter {
 
   async collectTurns(
     options: HarnessSyncOptions,
-    deps: { cursorStore: CursorStoreLike; logger: ReporterLogger }
+    deps: HarnessSyncDeps
   ): Promise<HarnessSyncOutput> {
+    return collectSessionBatches(this.streamTurns(options, deps))
+  }
+
+  async *streamTurns(
+    options: HarnessSyncOptions,
+    deps: HarnessSyncDeps
+  ): AsyncGenerator<HarnessSessionBatch> {
     const root = options.dataDir ? path.resolve(options.dataDir) : this.getDefaultSessionsDir()
     if (!existsSync(root)) {
-      return { turns: [], scannedSessions: 0, cursorUpdates: [] }
+      return
     }
 
     const now = new Date()
     const version = await this.detectBinaryVersion()
-    const turns: TelemetryTurnIngestInput[] = []
-    const cursorUpdates: SessionCursor[] = []
     const seenSessions = new Set<string>()
-    let scannedSessions = 0
+    let turnsFound = 0
 
     const files = await walkJsonlFiles(root)
     const totalFiles = files.length
@@ -289,44 +296,53 @@ export class PiHarnessAdapter implements HarnessAdapter {
       options.onProgress?.({ completed: 0, total: totalFiles, turnsFound: 0 })
     }
 
-    for (const [idx, filePath] of files.entries()) {
+    const reads = orderedMap(files, options.concurrency, async (filePath) => {
+      const inferredId = inferSessionIdFromFilename(filePath)
+      if (options.sessionId && inferredId !== options.sessionId) return undefined
+
+      const fileStat = await stat(filePath).catch(() => null)
+      if (!fileStat) return undefined
+      if (options.since && fileStat.mtime < options.since) return undefined
+
+      const scan = await options.scanState?.inspect(filePath)
+      if (scan?.mode === 'skip') {
+        const known = scan.previous?.cursors[0]?.sessionId
+        return known ? { sessionId: known, scan, lines: null } : undefined
+      }
+      const lines = await parsePiSessionFile(filePath)
+      if (lines.length === 0) return undefined
+
+      const meta = extractPiSessionMeta(lines, { fallbackSessionId: inferredId })
+      const sessionId = meta.sessionId ?? inferredId
+      if (options.sessionId && sessionId !== options.sessionId) return undefined
+      return { sessionId, scan, lines }
+    })
+    let completed = 0
+    for await (const item of reads) {
       try {
-        const inferredId = inferSessionIdFromFilename(filePath)
-        if (options.sessionId && inferredId !== options.sessionId) continue
-
-        const fileStat = await stat(filePath).catch(() => null)
-        if (!fileStat) continue
-        if (options.since && fileStat.mtime < options.since) continue
-
-        const lines = await parsePiSessionFile(filePath)
-        if (lines.length === 0) continue
-
-        const meta = extractPiSessionMeta(lines, { fallbackSessionId: inferredId })
-        const sessionId = meta.sessionId ?? inferredId
-        if (options.sessionId && sessionId !== options.sessionId) continue
-        if (seenSessions.has(sessionId)) continue
-        seenSessions.add(sessionId)
-        scannedSessions += 1
-
+        // Deduplicate in discovery order even if a later read finishes first.
+        if (!item || seenSessions.has(item.sessionId)) continue
+        seenSessions.add(item.sessionId)
+        const { sessionId, scan, lines } = item
+        if (!lines) {
+          yield sessionBatch(options.since)
+          continue
+        }
+        const cursorUpdates: SessionCursor[] = []
         const cursor = options.includeReported
           ? null
-          : await deps.cursorStore.getSession(this.id, sessionId)
+          : await (scan?.cursor(sessionId) ?? deps.cursorStore.getSession(this.id, sessionId))
 
         const extracted = extractTurnsFromPiSession(lines, {
           fallbackSessionId: sessionId,
           harness: this.id,
           ...(version ? { harnessVersion: version } : {}),
           ...(cursor ? { afterLineIndex: cursor.lastStepIndex } : {}),
-          finalizeLastTurn: now.getTime() - fileStat.mtimeMs > IDLE_FINALIZE_MS,
         })
 
         const filteredTurns = options.since
           ? extracted.turns.filter((turn) => Date.parse(turn.endedAt) >= options.since!.getTime())
           : extracted.turns
-        if (filteredTurns.length > 0) {
-          turns.push(...filteredTurns)
-        }
-
         if (extracted.highestReportedLineIndex !== null) {
           const lastTurn = extracted.turns[extracted.turns.length - 1]
           cursorUpdates.push({
@@ -336,25 +352,21 @@ export class PiHarnessAdapter implements HarnessAdapter {
             updatedAt: now.toISOString(),
           })
         }
+        await scan?.stage(
+          [
+            {
+              sessionId,
+              cursor,
+              update: extracted.turns.length ? cursorUpdates.at(-1) : undefined,
+            },
+          ],
+          extracted.pendingTurns > 0
+        )
+        turnsFound += filteredTurns.length
+        yield sessionBatch(options.since, filteredTurns, cursorUpdates)
       } finally {
-        options.onProgress?.({
-          completed: idx + 1,
-          total: totalFiles,
-          turnsFound: turns.length,
-        })
+        options.onProgress?.({ completed: ++completed, total: totalFiles, turnsFound })
       }
-    }
-
-    deps.logger.debug('Collected Pi turns during sync', {
-      harness: this.id,
-      scannedSessions,
-      turns: turns.length,
-    })
-
-    return {
-      turns,
-      scannedSessions,
-      cursorUpdates,
     }
   }
 

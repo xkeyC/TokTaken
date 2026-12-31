@@ -1,3 +1,4 @@
+import { applyProjectMode, replaceLegacyRelay, markPluginsUpdated } from './privacy.js'
 import os from 'node:os'
 import { emitKeypressEvents, type Key } from 'node:readline'
 import {
@@ -23,6 +24,7 @@ import {
   getOutdatedHarnessStatuses,
   renderOutdatedPluginsCallout,
 } from './plugin-updates.js'
+import { stopRelayIfNoPluginsInstalled } from './commands.js'
 import { PromptCancelledError, type PromptAdapter } from './prompts.js'
 import {
   isSyncCapableAdapter,
@@ -124,9 +126,10 @@ export async function runSetupWizard(options: SetupWizardOptions): Promise<numbe
       writeOut(`${ui.railLine()}\n`)
     }
 
-    const config = await loadReporterConfig({ paths, env })
+    const config = await loadReporterConfig({ paths, env, readOnly: true })
     const hasExistingAuth = Boolean(config.deviceKey && config.apiUrl)
     let needsAuth = !hasExistingAuth || Boolean(options.forceReauth)
+    let credentials: { apiUrl: string; deviceKey: string } | undefined
     let didAuthorizeNewCredentials = false
 
     if (hasExistingAuth && !options.forceReauth) {
@@ -196,7 +199,7 @@ export async function runSetupWizard(options: SetupWizardOptions): Promise<numbe
         ...(options.hasCustomStdout ? { hasCustomStdout: true } : {}),
         ...(options.hostname ? { hostname: options.hostname } : {}),
         onAuthorized: async ({ apiUrl, deviceKey }) => {
-          await updateStoredConfig({ apiUrl, deviceKey }, paths)
+          credentials = { apiUrl, deviceKey }
         },
       })
 
@@ -206,7 +209,26 @@ export async function runSetupWizard(options: SetupWizardOptions): Promise<numbe
       didAuthorizeNewCredentials = true
     }
 
-    await runHarnessConfigurationStep({
+    const primary = config.upstreams.find((u) => u.primary) ?? config.upstreams[0]!
+    writeOut(
+      `${ui.note(
+        ['部分脱敏仅发首尾字符，完全脱敏不发名称；均可在控制台备注'],
+        { title: `隐私说明 · ${primary.name}` }
+      )}\n`
+    )
+    const mode = await prompts.select<'partial' | 'full'>({
+      message: '你希望如何显示项目名？',
+      defaultValue: primary.projectNameMode === 'full' ? 'full' : 'partial',
+      options: [
+        { value: 'partial', label: '部分脱敏（默认）    TokTaken → To****en' },
+        { value: 'full', label: '完全脱敏            TokTaken → 项目 3e134aa7' },
+      ],
+    })
+    if (credentials) await updateStoredConfig(credentials, paths)
+    const next = await loadReporterConfig({ paths, env })
+    await applyProjectMode(paths, next, next.upstreams.find((u) => u.primary) ?? next.upstreams[0]!, mode, env, cliEntryPath, options.fetchImpl)
+    await replaceLegacyRelay(paths, env, cliEntryPath)
+    const refreshedAll = await runHarnessConfigurationStep({
       registry,
       paths,
       env,
@@ -220,6 +242,7 @@ export async function runSetupWizard(options: SetupWizardOptions): Promise<numbe
       ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
     })
 
+    if (refreshedAll) await markPluginsUpdated(paths)
     return 0
   } catch (error) {
     if (error instanceof PromptCancelledError) {
@@ -341,11 +364,11 @@ export async function runUpstreamAuthorizationWizard(
 
 export async function runHarnessConfigurationStep(
   options: HarnessConfigurationStepOptions
-): Promise<void> {
+): Promise<boolean> {
   const { registry, paths, env, cliEntryPath, prompts, writeOut } = options
   const ui = options.ui ?? createCliUi({ useColor: false })
 
-  const adapters = registry.list()
+  const adapters = registry.listPlugins()
   const statuses = await collectHarnessStatuses(registry)
   const statusMap = new Map<string, HarnessStatusInfo>(
     statuses.map((status) => [status.harness, status])
@@ -358,12 +381,25 @@ export async function runHarnessConfigurationStep(
   if (outdatedStatuses.length > 0) {
     writeOut(
       `${ui.railLine()}\n${renderOutdatedPluginsCallout(outdatedStatuses, ui, {
-        actionHint: '已默认勾选已启用的 Harness，直接按 Enter 确认即可更新至当前 CLI 版本。',
+        actionHint: '勾选需更新的 Harness，按 Enter 更新至当前 CLI 版本。',
       })}`
     )
   }
 
-  writeOut(`${ui.railLine()}\n`)
+  const { CodexHarnessAdapter } = await import('@toktaken/harness-codex')
+  const { readCodexHooks, reviewCodexHooks } = await import('./codex-approval.js')
+  const codex = registry.get('codex')
+  const codexInstalled = statusMap.get('codex')?.installed
+  const keepCodex = codexInstalled && codex instanceof CodexHarnessAdapter &&
+    (await readCodexHooks(codex))?.every(hook => hook.status === 'trusted')
+  const disclosureItems = [
+    '仅上报模型/Token/耗时/标识等用量数据，不发送对话正文',
+    '触发时机：PostToolUse / Stop / SubagentStop / SessionEnd 等会话事件',
+    ...(codex
+      ? ['勾选 Codex 即同意安装共用插件并授权执行上述命令']
+      : []),
+  ]
+  writeOut(`${ui.note(disclosureItems, { title: '上报说明' })}\n`)
   const selectedIds = await prompts.multiSelect({
     message: '请选择要配置上报插件的 Harness',
     hint: '↑/↓ 移动 · Space 勾选 · A 全选 · Enter 确认 · Esc 取消',
@@ -375,7 +411,7 @@ export async function runHarnessConfigurationStep(
         installed && status?.pluginUpdateAvailable
           ? `⚠ 需更新 (${formatPluginVersionTransition(status, 'zh')})`
           : installed
-            ? `● 已启用${status?.installedPluginVersion ? ` (v${status.installedPluginVersion})` : ''}`
+            ? `● 已安装${status?.installedPluginVersion ? ` (v${status.installedPluginVersion})` : ''}`
             : detected
               ? '• 检测到程序或会话数据'
               : status?.configDirOnly
@@ -384,8 +420,8 @@ export async function runHarnessConfigurationStep(
       return {
         value: adapter.id,
         label: `${adapter.displayName} (${adapter.id})`,
-        hint: badge,
-        checked: hadPreviouslyInstalled ? installed : detected,
+        hint: adapter === codex && installed ? `${badge} · ${keepCodex ? '取消勾选将卸载' : '未勾选保留现状'}` : badge,
+        checked: adapter === codex ? Boolean(keepCodex) : hadPreviouslyInstalled ? installed : detected,
       }
     }),
   })
@@ -416,11 +452,14 @@ export async function runHarnessConfigurationStep(
       for (const warning of result.warnings ?? []) {
         writeOut(`${ui.statusLine('warn', warning, 4)}\n`)
       }
+      if (adapter instanceof CodexHarnessAdapter && prompts.isInteractive) {
+        await reviewCodexHooks(adapter, cliEntryPath, writeOut, ui)
+      }
       const hint = getHarnessActivationHint(adapter.id, 'zh')
-      if (hint) {
+      if (hint && !(adapter instanceof CodexHarnessAdapter)) {
         activationHints.push({ displayName: adapter.displayName, hint })
       }
-    } else if (wasInstalled) {
+    } else if (wasInstalled && (adapter !== codex || keepCodex)) {
       const result = await adapter.uninstall()
       if (result.removed) {
         removedCount += 1
@@ -435,6 +474,8 @@ export async function runHarnessConfigurationStep(
       }
     }
   }
+
+  await stopRelayIfNoPluginsInstalled({ registry, paths })
 
   if (activationHints.length > 0) {
     writeOut(`${ui.railLine()}\n`)
@@ -453,7 +494,7 @@ export async function runHarnessConfigurationStep(
     writeOut(
       `${ui.statusLine(
         'success',
-        `配置完成：已启用${installedCount}个 Harness${removedCount > 0 ? `，已移除${removedCount}个` : ''}。`
+        `配置完成：已安装${installedCount}个 Harness${removedCount > 0 ? `，已移除${removedCount}个` : ''}。`
       )}\n`
     )
   }
@@ -474,7 +515,7 @@ export async function runHarnessConfigurationStep(
         {
           value: 'all',
           label: '全部上报',
-          hint: `同步所有已启用 Harness 的历史会话${!hadPreviouslyInstalled ? '（首次接入推荐）' : ''}`,
+          hint: `同步所有已选 Harness 的历史会话${!hadPreviouslyInstalled ? '（首次接入推荐）' : ''}`,
         },
         {
           value: 'partial',
@@ -484,7 +525,7 @@ export async function runHarnessConfigurationStep(
         {
           value: 'none',
           label: '完全不上报',
-          hint: `跳过历史数据，仅上报后续新会话${hadPreviouslyInstalled ? '（默认）' : ''}`,
+          hint: `跳过历史数据同步${hadPreviouslyInstalled ? '（默认）' : ''}`,
         },
       ],
     })
@@ -492,9 +533,7 @@ export async function runHarnessConfigurationStep(
     const includeReported = Boolean(options.didAuthorizeNewCredentials)
 
     if (syncChoice === 'none') {
-      writeOut(
-        `${ui.statusLine('info', '已跳过历史数据同步，后续新会话将自动实时上报。', 2)}\n`
-      )
+      writeOut(`${ui.statusLine('info', '已跳过历史数据同步。', 2)}\n`)
     } else if (syncChoice === 'all') {
       const syncResult = await runHistoricalSync({
         adapters: selectedAdaptersWithSync,
@@ -524,7 +563,7 @@ export async function runHarnessConfigurationStep(
           return {
             value: adapter.id,
             label: `${adapter.displayName} (${adapter.id})`,
-            hint: isEnabledNow ? '● 已启用' : '• 本机可用',
+            hint: isEnabledNow ? '● 已选择' : '• 本机可用',
             checked: isEnabledNow,
           }
         }),
@@ -559,6 +598,9 @@ export async function runHarnessConfigurationStep(
       `${ui.railLine()}\n${ui.footer('运行 `toktaken` 打开控制台，或运行 `toktaken status` 查看上报状态')}\n`
     )
   }
+
+  // An unchecked, untrusted Codex installation keeps its existing hook runtime.
+  return !codexInstalled || Boolean(keepCodex) || selectedSet.has('codex')
 }
 
 async function runAuthorizationFlow(options: {
@@ -917,9 +959,7 @@ function writePostSyncSummary(
   ui: CliUi
 ): void {
   if (result.totalTurns === 0) {
-    writeOut(
-      `${ui.statusLine('info', '未发现需要同步的本机历史会话数据，后续新会话将自动实时上报。', 2)}\n`
-    )
+    writeOut(`${ui.statusLine('info', '未发现需要同步的本机历史会话数据。', 2)}\n`)
     return
   }
 

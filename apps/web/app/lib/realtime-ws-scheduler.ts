@@ -2,15 +2,17 @@ import { isDocumentHidden } from '~/lib/realtime-ws'
 
 export const REALTIME_WS_CLOSE_GRACE_MS = 5_000
 export const REALTIME_WS_PING_INTERVAL_MS = 45_000
+export const REALTIME_WS_PONG_TIMEOUT_MS = 10_000
 export const REALTIME_WS_HIDDEN_IDLE_CLOSE_MS = 180_000
 export const REALTIME_WS_RECONNECT_DELAYS_MS = [1_000, 2_000, 4_000, 8_000, 15_000] as const
 
-type TimerKind = 'grace' | 'hidden' | 'reconnect'
+type TimerKind = 'grace' | 'hidden' | 'reconnect' | 'pong'
 
 /**
  * Pure timer coordinator for the tab-singleton realtime WebSocket transport:
  * - 5s grace-close window on route transitions when active subscriptions hit 0
  * - 45s keep-alive ping while visible to prevent CDN idle drops
+ * - 10s pong liveness timeout to detect half-open connections and recover via fallback/reconnect
  * - 3-minute hidden-tab idle close timer to eliminate background traffic
  * - Exponential backoff reconnect (1s -> 2s -> 4s -> 8s -> 15s)
  */
@@ -20,6 +22,7 @@ export class RealtimeWsScheduler {
     grace: undefined,
     hidden: undefined,
     reconnect: undefined,
+    pong: undefined,
   }
 
   private pingTimer: ReturnType<typeof setInterval> | null = null
@@ -51,6 +54,16 @@ export class RealtimeWsScheduler {
     })
   }
 
+  schedulePongTimeout(onTimeout: () => void): void {
+    this.set('pong', REALTIME_WS_PONG_TIMEOUT_MS, () => {
+      if (!isDocumentHidden()) onTimeout()
+    })
+  }
+
+  clearPongTimeout(): void {
+    this.clear('pong')
+  }
+
   resetPing(onPing: () => void): void {
     this.stopPing()
     this.pingTimer = setInterval(() => {
@@ -59,6 +72,7 @@ export class RealtimeWsScheduler {
   }
 
   stopPing(): void {
+    this.clear('pong')
     if (!this.pingTimer) return
     clearInterval(this.pingTimer)
     this.pingTimer = null

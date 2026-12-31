@@ -1,5 +1,6 @@
 #!/usr/bin/env node
-import { runCli } from './cli.js'
-
-const exitCode = await runCli({ argv: process.argv.slice(2) })
-process.exitCode = exitCode
+const argv = process.argv.slice(2)
+process.exitCode =
+  argv[0] === 'hook'
+    ? await (await import('./hook.js')).runHook({ argv })
+    : await (await import('./cli.js')).runCli({ argv })

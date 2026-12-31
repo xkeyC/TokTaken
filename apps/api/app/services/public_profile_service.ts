@@ -1,4 +1,5 @@
 import { inject } from '@adonisjs/core'
+import { LOW_CONFIDENCE_TURN_CAP_MS } from '@toktaken/shared'
 import type {
   PublicProfileDimensionItem,
   PublicProfileHeatmapDay,
@@ -29,8 +30,7 @@ import PublicProfileIdCodec from '#services/public_profile_id_codec'
 import { TelemetryStoreContract } from '#telemetry/contracts/telemetry_store_contract'
 
 const DAY_MS = 24 * 60 * 60 * 1000
-/** Per-turn cap (30 min) per docs/telemetry-duration.md to resist idle/sleep outliers. */
-const MAX_PUBLIC_TURN_DURATION_MS = 30 * 60 * 1000
+const MAX_PUBLIC_TURN_DURATION_MS = LOW_CONFIDENCE_TURN_CAP_MS
 const MODEL_QUERY_LIMIT = 50
 const HARNESS_QUERY_LIMIT = 24
 const EFFORT_QUERY_LIMIT = 12
@@ -320,6 +320,8 @@ export default class PublicProfileService {
       this.telemetryStore.queryBreakdown({
         timeRange: trendWindow.timeRange,
         dimension: 'reasoningEffort',
+        includeTurnDuration: true,
+        maxTurnDurationMs: MAX_PUBLIC_TURN_DURATION_MS,
         filters,
         limit: EFFORT_QUERY_LIMIT,
       }),

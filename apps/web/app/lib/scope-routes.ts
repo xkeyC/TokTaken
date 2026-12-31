@@ -45,7 +45,13 @@ function safeDecodeSegment(segment: string): string {
 }
 
 export function parseScopeFromPath(path: string): ParsedRouteScope {
-  if (path === '/' || path === '/models' || path.startsWith('/models/')) {
+  if (
+    path === '/' ||
+    path === '/models' ||
+    path.startsWith('/models/') ||
+    path === '/projects' ||
+    path.startsWith('/projects/')
+  ) {
     return { mode: 'personal' }
   }
 

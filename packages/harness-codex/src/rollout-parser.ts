@@ -3,7 +3,14 @@ import { createReadStream } from 'node:fs'
 import type { Readable, Transform } from 'node:stream'
 import { StringDecoder } from 'node:string_decoder'
 import * as zlib from 'node:zlib'
-import { normalizeModelIdentifier, resolveProjectKey, toValidIsoTimestamp } from '@toktaken/harness-core'
+import {
+  elapsedMs,
+  estimateGapMs,
+  normalizeModelIdentifier,
+  resolveProjectKey,
+  toValidIsoTimestamp,
+  TurnActivity,
+} from '@toktaken/harness-core/hook'
 import type {
   RequestTokenUsageInput,
   TelemetryRequestInput,
@@ -20,10 +27,6 @@ import {
   type CodexTokenUsageRecordPayload,
   type CodexTurnContextPayload,
 } from './types.js'
-
-/** Cap fallback timestamp-diff duration per docs/telemetry-duration.md (30 minutes). */
-const MAX_FALLBACK_DURATION_MS = 1_800_000
-const MAX_REQUEST_DURATION_MS = 3_600_000
 
 const CANONICAL_PROVIDERS = new Set([
   'openai',
@@ -146,7 +149,8 @@ interface CodexTurnSegment {
   lastLine: number
   startedAt: string | undefined
   endedAt: string | undefined
-  exactDurationMs: number | undefined
+  activity: TurnActivity
+  lastActivityTs: string | undefined
   ttftMs: number | undefined
   settled: boolean
   status: TelemetryTurnStatus
@@ -154,6 +158,7 @@ interface CodexTurnSegment {
   workspaceRoots: string[]
   model: string | undefined
   effort: string | undefined
+  dispatchTs: string | undefined
   lastBoundaryTs: string | undefined
   requests: CodexRequestDraft[]
   seenResponseIds: Set<string>
@@ -262,6 +267,13 @@ function parseJsonlLineInto(
           ...(typeof record.timestamp === 'string' ? { timestamp: record.timestamp } : {}),
           ...(typeof record.ordinal === 'number' ? { ordinal: record.ordinal } : {}),
           type: record.type,
+        }
+        // Retain timing keys only, never tool arguments, results or conversation text.
+        if (record.type === 'response_item') {
+          const item = record.payload as Record<string, unknown> | undefined
+          if (typeof item?.call_id === 'string') {
+            lightEntry.payload = { type: item.type, call_id: item.call_id, name: item.name }
+          }
         }
         out.push({ index, entry: lightEntry })
       } else {
@@ -461,7 +473,8 @@ export function extractTurnsFromRollout(
       lastLine: lineIndex,
       startedAt: timestamp,
       endedAt: undefined,
-      exactDurationMs: undefined,
+      activity: new TurnActivity(),
+      lastActivityTs: undefined,
       ttftMs: undefined,
       settled: false,
       status: 'completed',
@@ -469,6 +482,7 @@ export function extractTurnsFromRollout(
       workspaceRoots: latestWorkspaceRoots,
       model: latestModel,
       effort: latestEffort,
+      dispatchTs: undefined,
       lastBoundaryTs: timestamp,
       requests: [],
       seenResponseIds: new Set(),
@@ -508,14 +522,40 @@ export function extractTurnsFromRollout(
       continue
     }
 
+    if (entry.type === 'response_item' && activeTurn && !activeTurn.settled && entry.payload) {
+      const { type, call_id: id, name } = entry.payload
+      if (typeof id === 'string') {
+        if (type === 'function_call' || type === 'custom_tool_call') {
+          // Tool dispatch often precedes its token_usage_record. Freeze the model end
+          // before any approval or tool runtime, including for parallel calls.
+          if (!activeTurn.activity.pending) activeTurn.dispatchTs = ts
+          activeTurn.activity.startTool(
+            id,
+            ts,
+            name === 'request_user_input' || name === 'request_permissions'
+          )
+        } else if (type === 'function_call_output' || type === 'custom_tool_call_output') {
+          activeTurn.activity.endTool(id, ts)
+          activeTurn.dispatchTs = undefined
+          activeTurn.lastBoundaryTs = ts
+        }
+        activeTurn.lastActivityTs = ts
+      }
+    }
+
     if (entry.type === 'event_msg' && entry.payload) {
       const payload = entry.payload as CodexEventMsgPayload
       const msgType = readNonEmptyString(payload.type)
 
       if (msgType === 'task_started') {
         const turnId = readNonEmptyString(payload.turn_id) ?? `line:${index}`
-        const startedAt = epochSecondsToIso(payload.started_at) ?? ts
-        const seg = getOrCreateTurn(turnId, index, startedAt, readNonEmptyString(payload.root_turn_id))
+        const startedAt = ts ?? epochSecondsToIso(payload.started_at)
+        const seg = getOrCreateTurn(
+          turnId,
+          index,
+          startedAt,
+          readNonEmptyString(payload.root_turn_id)
+        )
         if (startedAt && !seg.startedAt) seg.startedAt = startedAt
         if (ts) seg.lastBoundaryTs = ts
         activeTurn = seg
@@ -529,12 +569,9 @@ export function extractTurnsFromRollout(
           seg.settled = true
           seg.status = 'completed'
           const startedAt = epochSecondsToIso(payload.started_at)
-          const completedAt = epochSecondsToIso(payload.completed_at) ?? ts
+          const completedAt = ts ?? epochSecondsToIso(payload.completed_at)
           if (startedAt && !seg.startedAt) seg.startedAt = startedAt
           if (completedAt) seg.endedAt = completedAt
-          if (isNonNegativeFinite(payload.duration_ms)) {
-            seg.exactDurationMs = Math.round(payload.duration_ms)
-          }
           if (isNonNegativeFinite(payload.time_to_first_token_ms)) {
             seg.ttftMs = Math.round(payload.time_to_first_token_ms)
           }
@@ -554,12 +591,9 @@ export function extractTurnsFromRollout(
               ? 'cancelled'
               : 'error'
           const startedAt = epochSecondsToIso(payload.started_at)
-          const completedAt = epochSecondsToIso(payload.completed_at) ?? ts
+          const completedAt = ts ?? epochSecondsToIso(payload.completed_at)
           if (startedAt && !seg.startedAt) seg.startedAt = startedAt
           if (completedAt) seg.endedAt = completedAt
-          if (isNonNegativeFinite(payload.duration_ms)) {
-            seg.exactDurationMs = Math.round(payload.duration_ms)
-          }
           seg.lastLine = Math.max(seg.lastLine, index)
         }
         continue
@@ -580,8 +614,7 @@ export function extractTurnsFromRollout(
         seg.requests.push({
           lineIndex: index,
           responseId: undefined,
-          timestamp: ts,
-          prevBoundaryTs: seg.lastBoundaryTs,
+          ...requestTiming(seg, ts),
           model: seg.model ?? latestModel,
           effort: seg.effort ?? latestEffort,
           usage: lastUsage,
@@ -591,11 +624,15 @@ export function extractTurnsFromRollout(
         continue
       }
 
-      if (activeTurn) {
-        activeTurn.lastLine = Math.max(activeTurn.lastLine, index)
-        // Tool/item completion inside the same turn advances the boundary before the next LLM request.
-        if (msgType === 'item_completed' && ts) {
-          activeTurn.lastBoundaryTs = ts
+      const seg = payload.turn_id ? byTurnId.get(payload.turn_id) : activeTurn
+      if (seg && !seg.settled) {
+        seg.lastLine = Math.max(seg.lastLine, index)
+        if (observeEvent(seg.activity, entry.payload, ts)) {
+          const item = entry.payload.item as { type?: string } | undefined
+          if (!seg.dispatchTs && item?.type !== 'Reasoning' && item?.type !== 'AgentMessage') {
+            seg.lastBoundaryTs = ts
+          }
+          seg.lastActivityTs = ts
         }
       }
       continue
@@ -619,8 +656,7 @@ export function extractTurnsFromRollout(
       seg.requests.push({
         lineIndex: index,
         responseId,
-        timestamp: ts,
-        prevBoundaryTs: seg.lastBoundaryTs,
+        ...requestTiming(seg, ts),
         model: readNonEmptyString(payload.model) ?? seg.model ?? latestModel,
         effort: readNonEmptyString(payload.effort)?.toLowerCase() ?? seg.effort ?? latestEffort,
         usage,
@@ -643,7 +679,7 @@ export function extractTurnsFromRollout(
 
   for (const [segIdx, seg] of segments.entries()) {
     const isLast = segIdx === segments.length - 1
-    if (isLast && !options.finalizeLastTurn && !seg.settled) {
+    if (isLast && !seg.settled && (!options.finalizeLastTurn || seg.activity.pending)) {
       pendingTurns += 1
       break
     }
@@ -668,6 +704,13 @@ export function extractTurnsFromRollout(
   }
 }
 
+function requestTiming(seg: CodexTurnSegment, usageAt: string | undefined) {
+  const timestamp = seg.dispatchTs ?? usageAt
+  const prevBoundaryTs = seg.dispatchTs || !seg.activity.pending ? seg.lastBoundaryTs : undefined
+  seg.dispatchTs = undefined
+  return { timestamp, prevBoundaryTs }
+}
+
 function buildTurn(
   seg: CodexTurnSegment,
   fresh: readonly CodexRequestDraft[],
@@ -681,18 +724,14 @@ function buildTurn(
   const baseTurnId = `${sessionId}:${seg.turnId}`
   const turnId = isContinuation ? `${baseTurnId}:cont:${first.lineIndex}` : baseTurnId
 
-  const startedAt = isContinuation ? (first.prevBoundaryTs ?? first.timestamp) : (seg.startedAt ?? first.timestamp)
-  const endedAt = seg.endedAt ?? last.timestamp ?? startedAt ?? new Date().toISOString()
-
-  let durationMs = 0
-  if (!isContinuation && seg.exactDurationMs !== undefined) {
-    durationMs = seg.exactDurationMs
-  } else {
-    const span = diffMs(startedAt, endedAt)
-    if (span !== undefined && span <= MAX_FALLBACK_DURATION_MS) {
-      durationMs = span
-    }
-  }
+  const startedAt = isContinuation
+    ? (first.prevBoundaryTs ?? first.timestamp)
+    : (seg.startedAt ?? first.timestamp)
+  const lastObservation = [seg.lastActivityTs, last.timestamp]
+    .filter((ts): ts is string => !!ts)
+    .sort()
+    .at(-1)
+  const endedAt = seg.endedAt ?? lastObservation ?? startedAt ?? new Date().toISOString()
 
   const projectKey = resolveProjectKey(
     seg.workspaceRoots.length > 0 ? seg.workspaceRoots : meta.workspaceRoots,
@@ -715,23 +754,24 @@ function buildTurn(
       draft.effort
     )
 
-    let reqDurationMs = 0
-    if (!isContinuation && fresh.length === 1 && seg.exactDurationMs !== undefined) {
-      reqDurationMs = Math.min(seg.exactDurationMs, MAX_REQUEST_DURATION_MS)
-    } else {
-      const span = diffMs(draft.prevBoundaryTs, draft.timestamp)
-      if (span !== undefined && span <= MAX_FALLBACK_DURATION_MS) {
-        reqDurationMs = span
-      }
-    }
-
+    // Usage records identify a response. Never copy task duration to a request.
     const ttftMs =
       !isContinuation &&
       sequence === 0 &&
       seg.ttftMs !== undefined &&
-      (reqDurationMs === 0 || seg.ttftMs <= reqDurationMs)
+      seg.ttftMs <= elapsedMs(draft.prevBoundaryTs, draft.timestamp)
         ? seg.ttftMs
         : undefined
+
+    if (ttftMs && draft.prevBoundaryTs) {
+      seg.activity.work(
+        draft.prevBoundaryTs,
+        Date.parse(draft.prevBoundaryTs) + ttftMs,
+        'inference'
+      )
+    }
+    const reqDurationMs = estimateGapMs(draft.prevBoundaryTs, draft.timestamp)
+    if (reqDurationMs) seg.activity.work(draft.prevBoundaryTs, draft.timestamp, 'inference', true)
 
     const requestType = meta.isSubagent || Boolean(subagentRole) ? 'subagent' : 'main'
     const requestId = draft.responseId
@@ -748,7 +788,11 @@ function buildTurn(
       ...(normalized.reasoningEffort ? { reasoningEffort: normalized.reasoningEffort } : {}),
       status: 'ok',
       streaming: true,
-      ...(draft.prevBoundaryTs ? { startedAt: draft.prevBoundaryTs } : draft.timestamp ? { startedAt: draft.timestamp } : {}),
+      ...(reqDurationMs && draft.prevBoundaryTs
+        ? { startedAt: draft.prevBoundaryTs }
+        : draft.timestamp
+          ? { startedAt: draft.timestamp }
+          : {}),
       ...(ttftMs !== undefined ? { ttftMs } : {}),
       durationMs: reqDurationMs,
       usage: mapCodexUsage(draft.usage),
@@ -770,7 +814,7 @@ function buildTurn(
     status: seg.status,
     ...(startedAt ? { startedAt } : {}),
     endedAt,
-    durationMs,
+    ...seg.activity.duration(startedAt, endedAt),
     requests,
     ...(Object.keys(tags).length > 0 ? { tags } : {}),
   }
@@ -891,10 +935,61 @@ function epochSecondsToIso(seconds: number | undefined): string | undefined {
   return Number.isNaN(date.getTime()) ? undefined : date.toISOString()
 }
 
-function diffMs(from: string | undefined, to: string | undefined): number | undefined {
-  if (!from || !to) return undefined
-  const delta = Date.parse(to) - Date.parse(from)
-  return Number.isFinite(delta) && delta >= 0 ? Math.round(delta) : undefined
+const ACTIVE_ITEMS = new Set([
+  'Reasoning',
+  'AgentMessage',
+  'CommandExecution',
+  'McpToolCall',
+  'FileChange',
+  'ImageView',
+  'ContextCompaction',
+  'WebSearch',
+  'CollabAgentToolCall',
+])
+
+function observeEvent(
+  activity: TurnActivity,
+  payload: Record<string, unknown>,
+  at?: string
+): boolean {
+  const id = readNonEmptyString(payload.call_id)
+  switch (payload.type) {
+    case 'item_completed': {
+      const item = payload.item as Record<string, unknown> | undefined
+      if (
+        item &&
+        typeof item.type === 'string' &&
+        ACTIVE_ITEMS.has(item.type) &&
+        typeof payload.started_at_ms === 'number' &&
+        typeof payload.completed_at_ms === 'number'
+      ) {
+        const branch = id ?? readNonEmptyString(item.call_id) ?? readNonEmptyString(item.id)
+        activity.work(payload.started_at_ms, payload.completed_at_ms, branch)
+      }
+      return true
+    }
+    case 'exec_approval_request':
+    case 'apply_patch_approval_request':
+    case 'request_permissions':
+    case 'request_user_input':
+      activity.pause(at, id)
+      return true
+    case 'exec_command_begin':
+    case 'patch_apply_begin':
+    case 'mcp_tool_call_begin':
+      if (id) {
+        activity.resumeIfPaused(at, id)
+        activity.startTool(id, at)
+      }
+      return true
+    case 'exec_command_end':
+    case 'patch_apply_end':
+    case 'mcp_tool_call_end':
+      if (id) activity.endTool(id, at)
+      return true
+    default:
+      return false
+  }
 }
 
 function isNonNegativeFinite(value: unknown): value is number {

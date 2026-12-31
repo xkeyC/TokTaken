@@ -1,26 +1,22 @@
-import path from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { applyProjectMode, replaceLegacyRelay, needsPluginRefresh, markPluginsUpdated } from './privacy.js'
 import {
-  createReporterLogger,
-  DiskSpoolStore,
-  FileCursorStore,
-  FileRealtimeCursorStore,
   loadReporterConfig,
   maskDeviceKey,
+  validMode,
+  setProjectNameMode,
   normalizeUpstreamName,
-  RelayClient,
   RelayServer,
   removeUpstreamConfig,
   resolveReporterPaths,
-  TelemetryReporter,
   updateStoredConfig,
   updateUpstreamConfig,
   upsertUpstreamConfig,
-  type HarnessRegistry,
+  HarnessRegistry,
   type ReporterPaths,
 } from '@toktaken/harness-core'
 import type { OpenBrowserFn } from './browser.js'
 import {
+  executeDeadLetterRepair,
   executeSpoolFlush,
   renderConfigShow,
   renderDoctorReport,
@@ -28,6 +24,7 @@ import {
   renderRelayStatus,
   renderStatusReport,
   renderUpstreamList,
+  stopRelayIfNoPluginsInstalled,
   stopRelayService,
 } from './commands.js'
 import { prepareHookRuntime } from './runtime.js'
@@ -38,10 +35,13 @@ import {
   updateHarnessesToBundledVersion,
 } from './plugin-updates.js'
 import { createTerminalPromptAdapter, type PromptAdapter } from './prompts.js'
-import { createDefaultHarnessRegistry } from './registry.js'
+import { loadAdapter } from './adapter-loader.js'
+import { parseSimpleFlags, resolveDefaultCliEntryPath } from './arguments.js'
+import { runHook } from './hook.js'
 import { runSetupWizard, runUpstreamAuthorizationWizard } from './setup-wizard.js'
 import {
   isSyncCapableAdapter,
+  SyncCapabilityError,
   parseSinceOption,
   runHistoricalSync,
 } from './sync-runner.js'
@@ -66,7 +66,21 @@ export interface CliRunOptions {
 export async function runCli(options: CliRunOptions): Promise<number> {
   const env = options.env ?? process.env
   const paths = options.paths ?? resolveReporterPaths({ env })
-  const registry = options.registry ?? createDefaultHarnessRegistry()
+  const [command, ...rest] = options.argv
+  if (command === 'hook') return runHook(options)
+  const target = ['sync', 'install', 'update', 'uninstall'].includes(command ?? '')
+    ? parseSimpleFlags(rest).positionals[0]
+    : undefined
+  const targeted = !options.registry && target && target !== 'all'
+  const registry =
+    options.registry ??
+    (targeted
+      ? new HarnessRegistry()
+      : (await import('./registry.js')).createDefaultHarnessRegistry())
+  if (targeted) {
+    const adapter = await loadAdapter(target)
+    if (adapter) registry.register(adapter)
+  }
   const prompts = options.prompts ?? createTerminalPromptAdapter()
   const writeOut = options.stdout ?? ((chunk: string) => process.stdout.write(chunk))
   const writeErr = options.stderr ?? ((chunk: string) => process.stderr.write(chunk))
@@ -81,7 +95,13 @@ export async function runCli(options: CliRunOptions): Promise<number> {
       }),
   })
 
-  const [command, ...rest] = options.argv
+  if (['install', 'update', 'uninstall'].includes(command ?? '')) {
+    const adapter = target && registry.get(target)
+    if (adapter && adapter.syncOnly) {
+      writeErr(adapter.description + '\n')
+      return 1
+    }
+  }
   const mayInstall =
     (!command && prompts.isInteractive) ||
     (command === 'config' && !rest.length && prompts.isInteractive) ||
@@ -95,7 +115,6 @@ export async function runCli(options: CliRunOptions): Promise<number> {
     }
   }
   const skipThemeProbe =
-    command === 'hook' ||
     command === '--version' ||
     command === '-v' ||
     rest.includes('--json') ||
@@ -204,23 +223,16 @@ export async function runCli(options: CliRunOptions): Promise<number> {
           hasCustomStdout
         )
       case 'update':
-        return await handleUpdate(rest, registry, cliEntryPath, writeOut, ui)
+        await replaceLegacyRelay(paths, env, cliEntryPath)
+        const refresh = !target && needsPluginRefresh(paths)
+        const result = await handleUpdate(refresh ? [...rest, '--force'] : rest, registry, cliEntryPath, writeOut, ui)
+        if (refresh && !result) await markPluginsUpdated(paths)
+        return result
       case 'uninstall':
-        return await handleUninstall(rest, registry, writeOut, writeErr, ui)
+        return await handleUninstall(rest, registry, paths, writeOut, writeErr, ui, Boolean(targeted))
       case 'status':
         await handleStatus(rest, registry, paths, env, writeOut, ui, options.fetchImpl)
         return 0
-      case 'hook':
-        return await handleHook(
-          rest,
-          registry,
-          paths,
-          env,
-          cliEntryPath,
-          options.stdinText,
-          writeOut,
-          options.fetchImpl
-        )
       case 'sync':
         return await handleSync(
           rest,
@@ -237,7 +249,36 @@ export async function runCli(options: CliRunOptions): Promise<number> {
         return await handleFlush(rest, paths, env, writeOut, ui, options.fetchImpl)
       case 'relay':
         return await handleRelay(rest, paths, env, writeOut, writeErr, ui, options.fetchImpl)
-      case 'doctor':
+      case 'doctor': {
+        const usage = 'Usage: toktaken doctor [--repair [--upstream <name>]]\n'
+        if (rest.includes('--help') || rest.includes('-h')) {
+          writeOut(usage)
+          return 0
+        }
+        if (rest.length) {
+          const { flags, positionals } = parseSimpleFlags(rest)
+          const upstream =
+            typeof flags.upstream === 'string' ? normalizeUpstreamName(flags.upstream) : null
+          // Reject misspelled or incomplete filters instead of repairing every target.
+          const keys = Object.keys(flags)
+          if (
+            flags.repair !== true ||
+            positionals.length ||
+            keys.some((key) => key !== 'repair' && key !== 'upstream') ||
+            (flags.upstream !== undefined && !upstream) ||
+            rest.filter((arg) => arg.startsWith('--')).length !== keys.length
+          ) {
+            writeErr(usage)
+            return 1
+          }
+          return await executeDeadLetterRepair({
+            paths,
+            env,
+            writeOut,
+            ui,
+            ...(upstream ? { upstream } : {}),
+          })
+        }
         await renderDoctorReport({
           registry,
           paths,
@@ -247,6 +288,7 @@ export async function runCli(options: CliRunOptions): Promise<number> {
           ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
         })
         return 0
+      }
       default:
         writeErr(
           `${ui.statusLine('error', `Unknown command: "${command}"`)}\n\n${formatHelpText(registry, ui)}`
@@ -254,7 +296,9 @@ export async function runCli(options: CliRunOptions): Promise<number> {
         return 1
     }
   } catch (error) {
-    const message = error instanceof Error ? error.message : String(error)
+    const sensitive = ['sync', 'flush', 'doctor', 'status', 'relay'].includes(command)
+    const message = sensitive && !(error instanceof SyncCapabilityError) ? '本地遥测操作失败，请检查配置和文件访问权限。' :
+      error instanceof Error ? error.message : String(error)
     writeErr(`${ui.statusLine('error', `Error: ${message}`)}\n`)
     return 1
   }
@@ -369,15 +413,44 @@ async function handleConfig(
       changed = true
     }
 
-    if (!changed) {
+    const mode = parsed.flags['project-name-mode']
+    if (mode !== undefined && !validMode(mode)) {
+      const { upstreams } = await loadReporterConfig({ paths, env })
+      const target = parsed.flags.upstream === undefined
+        ? upstreams.find((u) => u.primary) ?? upstreams[0]
+        : upstreams.find((u) => u.name === parsed.flags.upstream)
+      if (target) await setProjectNameMode(paths, target, 'invalid')
+      writeErr(target ? '已暂停该上游上报，--project-name-mode 必须为 partial 或 full。\n' : 'Unknown upstream.\n')
+      return 1
+    }
+    if (parsed.flags.upstream !== undefined && (mode === undefined || changed)) {
+      writeErr('--upstream 仅适用于单独设置 --project-name-mode。\n')
+      return 1
+    }
+    if (!changed && mode === undefined) {
       writeErr(
-        'Usage: toktaken config set [--api-url <url>] [--device-key <key>] [--disabled true|false] [--debug true|false] [--timeout-ms <ms>]\n'
+        'Usage: toktaken config set [--api-url <url>] [--device-key <key>] [--disabled true|false] [--debug true|false] [--timeout-ms <ms>] [--project-name-mode partial|full] [--upstream <name>]\n'
       )
       return 1
     }
 
-    await updateStoredConfig(patch, paths)
+    if (changed) await updateStoredConfig(patch, paths)
+    const relayStopped =
+      patch.disabled === true ? await stopRelayService({ paths, writeOut, ui, quiet: true }) : false
     const next = await loadReporterConfig({ paths, env })
+    const profile = parsed.flags.upstream !== undefined
+      ? next.upstreams.find((u) => u.name === parsed.flags.upstream)
+      : next.upstreams.find((u) => u.primary) ?? next.upstreams[0]
+    if (!profile) {
+      writeErr('Unknown upstream.\n')
+      return 1
+    }
+    if (mode !== undefined) await applyProjectMode(paths, next, profile, mode, env, cliEntryPath, fetchImpl)
+    if (!validMode(profile.projectNameMode)) {
+      writeErr('已暂停上报，project-name-mode 必须为 partial 或 full。\n')
+      return 1
+    }
+    writeOut(`${profile.name} · project-name-mode=${profile.projectNameMode}\n`)
     writeOut(`${ui.statusLine('success', `Updated ${paths.configFile}`)}\n`)
     writeOut(
       `${ui.kvRows(
@@ -391,6 +464,9 @@ async function handleConfig(
         { sep: '=' }
       )}\n`
     )
+    if (patch.disabled === true && relayStopped) {
+      writeOut(`${ui.statusLine('info', 'Stopped the local relay because reporting is disabled.')}\n`)
+    }
     return 0
   }
 
@@ -500,6 +576,7 @@ async function handleUpstream(
         [
           { key: 'apiUrl', value: result.upstream.apiUrl },
           { key: 'deviceKey', value: maskDeviceKey(result.upstream.deviceKey) },
+          { key: 'project-name-mode', value: result.upstream.privacy?.projectNameMode ?? 'partial' },
           { key: 'enabled', value: String(result.upstream.enabled !== false) },
         ],
         { sep: '=' }
@@ -648,15 +725,22 @@ async function handleInstall(
         ...(hasCustomStdout ? { hasCustomStdout: true } : {}),
       })
     }
-    const names = registry.list().map((item) => item.id).join(' | ')
+    const names = registry.listPlugins().map((item) => item.id).join(' | ')
     writeErr(`Usage: toktaken install <${names} | all> [--dir <pluginsDir>]\n`)
     return 1
   }
 
-  const adapters = target === 'all' ? registry.list() : [registry.require(target)]
+  const adapters = target === 'all'
+    ? registry.listPlugins()
+    : [registry.require(target)]
   const targetDir = typeof parsed.flags.dir === 'string' ? parsed.flags.dir : undefined
   const verbose = Boolean(parsed.flags.verbose)
 
+  const config = await loadReporterConfig({ paths, env })
+  for (const u of config.upstreams) {
+    writeOut(`${u.name} · ${validMode(u.projectNameMode) ? 'project-name-mode=' + u.projectNameMode : '已暂停上报，project-name-mode 必须为 partial 或 full。'}\n`)
+  }
+  await replaceLegacyRelay(paths, env, cliEntryPath)
   const installedRows = []
   for (const adapter of adapters) {
     const result = await adapter.install({
@@ -668,6 +752,7 @@ async function handleInstall(
     installedRows.push({ adapter, result })
   }
 
+  if (target === 'all' && !targetDir) await markPluginsUpdated(paths)
   writeOut(
     renderInstallSummaryCard({
       title: `TokTaken CLI v${CLI_VERSION} · Installed ${installedRows.length} Harness${installedRows.length === 1 ? '' : 'es'}`,
@@ -693,7 +778,7 @@ async function handleUpdate(
   const force = Boolean(parsed.flags.force)
   const verbose = Boolean(parsed.flags.verbose)
 
-  const candidates = !target || target === 'all' ? registry.list() : [registry.require(target)]
+  const candidates = !target || target === 'all' ? registry.listPlugins() : [registry.require(target)]
   const pairs = await Promise.all(
     candidates.map(async (adapter) => ({
       adapter,
@@ -757,19 +842,23 @@ async function handleUpdate(
 async function handleUninstall(
   args: string[],
   registry: HarnessRegistry,
+  paths: ReporterPaths,
   writeOut: (s: string) => void,
   writeErr: (s: string) => void,
-  ui: CliUi
+  ui: CliUi,
+  targeted: boolean
 ): Promise<number> {
   const parsed = parseSimpleFlags(args)
   const target = parsed.positionals[0]
   if (!target) {
-    const names = registry.list().map((item) => item.id).join(' | ')
+    const names = registry.listPlugins().map((item) => item.id).join(' | ')
     writeErr(`Usage: toktaken uninstall <${names} | all> [--dir <pluginsDir>]\n`)
     return 1
   }
 
-  const adapters = target === 'all' ? registry.list() : [registry.require(target)]
+  const adapters = target === 'all'
+    ? registry.listPlugins()
+    : [registry.require(target)]
   const targetDir = typeof parsed.flags.dir === 'string' ? parsed.flags.dir : undefined
 
   writeOut(`\n${ui.banner(`TokTaken CLI v${CLI_VERSION} · Uninstall Harness Plugins`)}\n${ui.railLine()}\n`)
@@ -783,6 +872,10 @@ async function handleUninstall(
         `${ui.bold(adapter.displayName.padEnd(18))}  ${ui.dim(result.harness.padEnd(16))}  ${result.removed ? ui.green('removed') : ui.dim('not installed')}`
       )}\n`
     )
+  }
+  // A targeted registry cannot prove that the last plugin was removed.
+  if (!targeted || !(await import('./plugin-presence.js')).hasManagedPlugin(targetDir)) {
+    await stopRelayIfNoPluginsInstalled({ registry, paths, ...(targetDir ? { targetDir } : {}) })
   }
   writeOut(`${ui.railLine()}\n${ui.footer(`Removed ${removedCount} harness(es)`)}\n`)
   return 0
@@ -810,127 +903,6 @@ async function handleStatus(
   })
 }
 
-async function handleHook(
-  args: string[],
-  registry: HarnessRegistry,
-  paths: ReporterPaths,
-  env: NodeJS.ProcessEnv,
-  cliEntryPath: string,
-  stdinOverride: string | undefined,
-  writeOut: (s: string) => void,
-  fetchImpl?: typeof fetch
-): Promise<number> {
-  const parsed = parseSimpleFlags(args)
-  const harnessId = parsed.positionals[0]
-  const event = parsed.positionals[1] ?? 'Stop'
-  const syncMode = Boolean(parsed.flags.sync)
-
-  const config = await loadReporterConfig({ paths, env })
-  const logger = createReporterLogger({ logFile: paths.logFile, debug: config.debug })
-  let stdoutPayload: Record<string, unknown> = {}
-
-  try {
-    if (!harnessId) {
-      logger.warn('Hook invoked without harness ID')
-      writeOut(`${JSON.stringify(stdoutPayload)}\n`)
-      return 0
-    }
-
-    const adapter = registry.get(harnessId)
-    if (!adapter) {
-      logger.warn('Hook invoked for unknown harness', { harnessId, event })
-      writeOut(`${JSON.stringify(stdoutPayload)}\n`)
-      return 0
-    }
-    if (adapter.defaultHookStdout) {
-      stdoutPayload = adapter.defaultHookStdout
-    }
-
-    const rawStdin = stdinOverride ?? (await readAllStdin())
-    const cursorStore = new FileCursorStore(paths.cursorDir)
-    const realtimeCursorStore = new FileRealtimeCursorStore(paths.realtimeCursorDir)
-    const hookOutput = await adapter.handleHook({
-      event,
-      rawStdin,
-      cliCommand: { nodePath: process.execPath, cliEntryPath },
-      config,
-      cursorStore,
-      realtimeCursorStore,
-      logger,
-      now: new Date(),
-    })
-
-    stdoutPayload = hookOutput.stdoutJson
-
-    if (!config.disabled) {
-      const relayClient = new RelayClient({
-        socketPath: paths.relaySocketPath,
-        logger,
-      })
-      const spawnSpec = !fetchImpl
-        ? { nodePath: process.execPath, cliEntryPath, env }
-        : undefined
-
-      // Empty reads may still advance over non-usage lines. Retry rejected pulses from the old offset.
-      const accepted = await relayClient.sendRealtime(hookOutput.realtime ?? [], spawnSpec)
-      if (
-        accepted &&
-        hookOutput.realtimeCursorUpdates &&
-        hookOutput.realtimeCursorUpdates.length > 0
-      ) {
-        await realtimeCursorStore.setMany(adapter.id, hookOutput.realtimeCursorUpdates)
-      }
-
-      if (hookOutput.turns.length > 0) {
-        const spool = new DiskSpoolStore({
-          spoolDir: paths.spoolDir,
-          deadLetterDir: paths.deadLetterDir,
-        })
-        const reporter = new TelemetryReporter({
-          config,
-          spool,
-          logger,
-          ...(fetchImpl ? { fetchImpl } : {}),
-        })
-        const queued = await reporter.enqueueTurns(hookOutput.turns)
-        if (hookOutput.cursorUpdates && hookOutput.cursorUpdates.length > 0) {
-          await cursorStore.setSessions(adapter.id, hookOutput.cursorUpdates)
-        }
-
-        if (queued > 0) {
-          logger.info('Enqueued telemetry turns from lifecycle hook', {
-            harness: adapter.id,
-            event,
-            queued,
-            upstreams: reporter.getEnabledUpstreams().map((u) => u.name),
-          })
-          await relayClient.requestFlush(
-            {
-              wait: syncMode,
-              fallback: {
-                reporter,
-                nodePath: process.execPath,
-                cliEntryPath,
-              },
-            },
-            spawnSpec
-          )
-        }
-      }
-    }
-  } catch (error) {
-    // Hooks MUST fail open and never break the host coding agent.
-    logger.error('Unhandled error in hook execution (failed open)', {
-      harnessId,
-      event,
-      error: error instanceof Error ? error.message : String(error),
-    })
-  }
-
-  writeOut(`${JSON.stringify(stdoutPayload)}\n`)
-  return 0
-}
-
 async function handleSync(
   args: string[],
   registry: HarnessRegistry,
@@ -946,7 +918,7 @@ async function handleSync(
   const target = parsed.positionals[0]
   if (!target) {
     writeErr(
-      'Usage: toktaken sync <harness|all> [--since 24h|7d|<iso>] [--session <id>] [--data-dir <path>] [--upstream <name>] [--include-reported] [--dry-run]\n'
+      'Usage: toktaken sync <harness|all> [--since 24h|7d|<iso>] [--session <id>] [--data-dir <path>] [--upstream <name>] [--concurrency <1-16>] [--include-reported] [--dry-run]\n'
     )
     return 1
   }
@@ -956,7 +928,7 @@ async function handleSync(
       ? registry.list().filter(isSyncCapableAdapter)
       : [registry.require(target)]
 
-  if (target !== 'all' && !adapters[0]?.collectTurns) {
+  if (target !== 'all' && (!adapters[0] || !isSyncCapableAdapter(adapters[0]))) {
     writeErr(`Harness "${adapters[0]?.id ?? target}" does not support offline sync.\n`)
     return 1
   }
@@ -985,7 +957,20 @@ async function handleSync(
   const includeReported = Boolean(parsed.flags['include-reported'])
   const dryRun = Boolean(parsed.flags['dry-run'])
 
+  const concurrency =
+    parsed.flags.concurrency === undefined ? undefined : Number(parsed.flags.concurrency)
+  if (
+    concurrency !== undefined &&
+    (parsed.flags.concurrency === true ||
+      !Number.isInteger(concurrency) ||
+      concurrency < 1 ||
+      concurrency > 16)
+  ) {
+    writeErr('Expected --concurrency <1-16>.\n')
+    return 1
+  }
   const result = await runHistoricalSync({
+    ...(concurrency !== undefined ? { concurrency } : {}),
     adapters,
     paths,
     env,
@@ -1059,7 +1044,7 @@ async function handleRelay(
         writeOut(
           `${ui.statusLine(
             'info',
-            `Relay already running (pid=${started.pid ?? 'unknown'}, socket=${started.socketPath})`
+            `Relay already running (pid=${started.pid ?? 'unknown'})`
           )}\n`
         )
       }
@@ -1077,7 +1062,7 @@ async function handleRelay(
         writeOut(
           `${ui.statusLine(
             'success',
-            `Relay listening on ${started.socketPath} (pid=${started.pid})`
+            `Relay running (pid=${started.pid})`
           )}\n`
         )
       }
@@ -1103,54 +1088,6 @@ async function handleRelay(
   return 1
 }
 
-async function readAllStdin(): Promise<string> {
-  if (process.stdin.isTTY) {
-    return ''
-  }
-  const chunks: Buffer[] = []
-  for await (const chunk of process.stdin) {
-    chunks.push(typeof chunk === 'string' ? Buffer.from(chunk) : chunk)
-  }
-  return Buffer.concat(chunks).toString('utf8')
-}
-
-function parseSimpleFlags(args: string[]): {
-  positionals: string[]
-  flags: Record<string, string | boolean>
-} {
-  const positionals: string[] = []
-  const flags: Record<string, string | boolean> = {}
-
-  for (let i = 0; i < args.length; i += 1) {
-    const token = args[i]
-    if (!token) continue
-    if (token.startsWith('--')) {
-      const eqIdx = token.indexOf('=')
-      if (eqIdx > 2) {
-        flags[token.slice(2, eqIdx)] = token.slice(eqIdx + 1)
-      } else {
-        const key = token.slice(2)
-        const next = args[i + 1]
-        if (next && !next.startsWith('--')) {
-          flags[key] = next
-          i += 1
-        } else {
-          flags[key] = true
-        }
-      }
-    } else {
-      positionals.push(token)
-    }
-  }
-
-  return { positionals, flags }
-}
-
-function resolveDefaultCliEntryPath(): string {
-  const here = path.dirname(fileURLToPath(import.meta.url))
-  return path.join(here, 'bin.js')
-}
-
 export function formatHelpText(
   registry: HarnessRegistry,
   ui: CliUi = createCliUi({ useColor: false })
@@ -1164,15 +1101,16 @@ export function formatHelpText(
     ['(no args)', 'Interactive Main Control Hub covering all CLI features'],
     ['setup [--api-url <url>]', 'Interactive device authorization, Harness setup & historical sync'],
     ['config [show|set|path]', 'Inspect or update API URL, device key, disabled, debug & timeout'],
+    ['config set --project-name-mode partial|full', 'Set project name privacy for the primary or named upstream (--upstream <name>)'],
     ['upstream <subcommand>', 'Manage reporting upstreams (list | add | set | enable | disable | remove)'],
     ['install [harness|all]', 'Interactive setup when omitted, or install a specific harness (--verbose)'],
     ['update [harness|all]', 'Update outdated installed Harness plugins to match CLI version (--verbose)'],
     ['uninstall <harness|all>', 'Uninstall telemetry hook/plugin for a harness'],
     ['status [--json]', 'Check config, all upstreams reachability, spool queue & harnesses'],
-    ['sync <harness|all> [opts]', 'Scan & report historical turns (--include-reported, --since 24h, --dry-run)'],
+    ['sync <harness|all> [opts]', 'Scan & report historical turns (--include-reported, --since 24h, --concurrency 4, --dry-run)'],
     ['flush [options]', 'Upload pending spooled turns (--quiet, --max <n>, --upstream <name>)'],
     ['relay [status|serve|stop]', 'Inspect or control the local multiplexed WebSocket relay'],
-    ['doctor', 'Run full local diagnostics across all upstreams and harnesses'],
+    ['doctor [--repair]', 'Run read-only diagnostics or re-queue safe dead letters (--upstream <name>)'],
     ['list', 'List all registered harness adapters'],
   ]
 

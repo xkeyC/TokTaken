@@ -1,5 +1,9 @@
 import type { MaybeRefOrGetter } from 'vue'
-import type { RealtimeWsConnectionState, RealtimeWsTarget } from '~/lib/realtime-ws'
+import type {
+  RealtimeWsConnectionState,
+  RealtimeWsSnapshotMessage,
+  RealtimeWsTarget,
+} from '~/lib/realtime-ws'
 import { useQueryClient } from '@tanstack/vue-query'
 import { computed, onScopeDispose, readonly, ref, toValue, watch } from 'vue'
 import { queryKeys } from '~/lib/query-keys'
@@ -12,7 +16,24 @@ import { getRealtimeTelemetryWsManager } from '~/services/realtime-ws.service'
 
 const INITIAL_BOOTSTRAP_TIMEOUT_MS = 1_500
 
-export function useRealtimeWsSubscription(target: MaybeRefOrGetter<RealtimeWsTarget | null>) {
+export function publishRealtimeSnapshot(
+  queryClient: ReturnType<typeof useQueryClient>,
+  msg: RealtimeWsSnapshotMessage,
+  userId?: number | null
+) {
+  const key =
+    msg.scope === 'personal'
+      ? queryKeys.analytics.personalRealtime(userId)
+      : queryKeys.analytics.organizationRealtime(msg.organizationId!)
+  // Cancel the retryer before writing, even if the HTTP transport ignores AbortSignal.
+  void queryClient.cancelQueries({ queryKey: key, exact: true })
+  queryClient.setQueryData(key, msg.data)
+}
+
+export function useRealtimeWsSubscription(
+  target: MaybeRefOrGetter<RealtimeWsTarget | null>,
+  options?: { userId?: MaybeRefOrGetter<number | null | undefined> }
+) {
   const connectionState = ref<RealtimeWsConnectionState>('connecting')
   const bootstrapElapsed = ref(false)
   const isWsFallback = computed(
@@ -20,7 +41,18 @@ export function useRealtimeWsSubscription(target: MaybeRefOrGetter<RealtimeWsTar
   )
 
   const normalizedTarget = computed(() => normalizeRealtimeTarget(toValue(target)))
-  const targetKey = computed(() => toRealtimeTargetKey(normalizedTarget.value))
+  const currentUserId = computed(() => {
+    const raw = options?.userId !== undefined ? toValue(options.userId) : undefined
+    return typeof raw === 'number' && Number.isInteger(raw) && raw > 0 ? raw : null
+  })
+  const targetKey = computed(() => {
+    const base = toRealtimeTargetKey(normalizedTarget.value)
+    if (!base) return null
+    if (normalizedTarget.value?.scope === 'personal' && currentUserId.value !== null) {
+      return `${base}:u:${currentUserId.value}`
+    }
+    return base
+  })
 
   let reconnectFn = () => {}
 
@@ -71,20 +103,23 @@ export function useRealtimeWsSubscription(target: MaybeRefOrGetter<RealtimeWsTar
       }
     })
 
-    const offSnapshot = manager.onSnapshot((msg) => {
+    const onSnapshot = (msg: RealtimeWsSnapshotMessage) => {
       if (!matchesRealtimeTarget(msg, normalizedTarget.value)) return
       hasSnapshotForTarget = true
       clearBootstrapTimer()
       bootstrapElapsed.value = false
 
-      if (msg.scope === 'personal') {
-        queryClient.setQueryData(queryKeys.analytics.personalRealtime(), msg.data)
-      } else if (typeof msg.organizationId === 'number') {
-        queryClient.setQueryData(
-          queryKeys.analytics.organizationRealtime(msg.organizationId),
-          msg.data
-        )
+      publishRealtimeSnapshot(queryClient, msg, currentUserId.value)
+    }
+
+    const offInvalidated = manager.onInvalidated((target, revoked) => {
+      if (toRealtimeTargetKey(target) !== toRealtimeTargetKey(normalizedTarget.value)) return
+      hasSnapshotForTarget = false
+      if (revoked && target.scope === 'organization') {
+        const queryKey = queryKeys.analytics.organizationRealtime(target.organizationId)
+        void queryClient.resetQueries({ queryKey, exact: true })
       }
+      startBootstrapTimer()
     })
 
     const handleVisibilityChange = () => {
@@ -108,7 +143,7 @@ export function useRealtimeWsSubscription(target: MaybeRefOrGetter<RealtimeWsTar
 
         const current = normalizedTarget.value
         if (!current) return
-        activeUnsubscribe = manager.subscribe(current)
+        activeUnsubscribe = manager.subscribe(current, onSnapshot)
         startBootstrapTimer()
       },
       { immediate: true }
@@ -119,7 +154,7 @@ export function useRealtimeWsSubscription(target: MaybeRefOrGetter<RealtimeWsTar
       activeUnsubscribe?.()
       activeUnsubscribe = null
       offStatus()
-      offSnapshot()
+      offInvalidated()
       if (typeof document !== 'undefined') {
         document.removeEventListener('visibilitychange', handleVisibilityChange)
       }

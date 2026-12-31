@@ -2,6 +2,7 @@ import type { AnalyticsScopeRef, AuthSessionResponse } from '@toktaken/shared'
 import { useQueryClient } from '@tanstack/vue-query'
 import { computed, watch } from 'vue'
 import { useAuthSessionQuery } from '~/composables/queries/useAuthSessionQuery'
+import { clearPersonalProjectCaches } from '~/lib/personal-project-isolation'
 import { queryKeys } from '~/lib/query-keys'
 import {
   buildScopeOrgManagePath,
@@ -14,6 +15,7 @@ import {
   resolveScopeSwitchTarget,
   writeStoredScopeHeader,
 } from '~/lib/scope-routes'
+import { getRealtimeTelemetryWsManager } from '~/services/realtime-ws.service'
 
 export function toScopeHeader(scope: AnalyticsScopeRef): string {
   if (scope.type === 'organization') {
@@ -25,6 +27,7 @@ export function toScopeHeader(scope: AnalyticsScopeRef): string {
 export function useWorkspaceScope() {
   const route = useRoute()
   const queryClient = useQueryClient()
+  const runtimeConfig = useRuntimeConfig()
   const { user, isPending: isSessionPending } = useAuthSessionQuery()
   const selectedScopeHeader = useState<string | null>('toktaken-workspace-scope', () =>
     readStoredScopeHeader()
@@ -108,6 +111,23 @@ export function useWorkspaceScope() {
   const isOrganizationScope = computed(() => activeScope.value?.type === 'organization')
   const isOrganizationAdmin = computed(() => isOrganizationAdminScope(activeScope.value))
 
+  function clearPersonalScopeData() {
+    const wsManager = import.meta.client
+      ? getRealtimeTelemetryWsManager(runtimeConfig.public.apiBaseUrl)
+      : null
+    clearPersonalProjectCaches(queryClient, wsManager)
+  }
+
+  watch(
+    isOrganizationScope,
+    (inOrg, wasInOrg) => {
+      if (inOrg && !wasInOrg) {
+        clearPersonalScopeData()
+      }
+    },
+    { flush: 'sync' }
+  )
+
   const activeOrganizationId = computed<number | null>(() => {
     if (activeScope.value?.type !== 'organization') return null
     const parsed = Number(activeScope.value.id)
@@ -145,6 +165,9 @@ export function useWorkspaceScope() {
   }
 
   async function selectScope(scope: AnalyticsScopeRef) {
+    if (scope.type === 'organization') {
+      clearPersonalScopeData()
+    }
     syncScopeCache(scope)
     const target = resolveScopeSwitchTarget(route.path, route.query, scope)
     if (target.path !== route.path) {

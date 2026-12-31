@@ -1,3 +1,4 @@
+import { transformPulseToV2, transformTurnToV2 } from '@toktaken/harness-core'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { existsSync } from 'node:fs'
@@ -168,7 +169,9 @@ describe('extractTurnsFromTranscript', () => {
     assert.ok(turn1 && turn2)
     assert.equal(turn1.turnId, `${SID}:u-1`)
     assert.equal(turn1.status, 'completed')
-    assert.equal(turn1.durationMs, 12500)
+    // No matching tool_use or API start in this older log. Preserve the two estimates.
+    assert.equal(turn1.durationMs, 5000)
+    assert.equal(turn1.durationSource, 'estimated')
     assert.equal(turn1.startedAt, at(0))
     assert.equal(turn1.requests.length, 2)
     const [r1, r2] = turn1.requests
@@ -599,7 +602,25 @@ describe('ClaudeCodeHarnessAdapter', () => {
       )
       const stopOut = await adapter.handleHook(stopCtx)
       assert.equal(stopOut.turns.length, 4)
+      const mask = Buffer.alloc(32)
+      const wireRequests = stopOut.turns.flatMap((turn) => {
+        const result = transformTurnToV2(turn, mask)
+        assert.ok(result.ok)
+        return result.payload.requests.map((r) => r.requestId)
+      })
+      const live = [pulse1, pulse2].flatMap((p) => {
+        const wire = transformPulseToV2(p.realtime![0]!, mask)
+        assert.ok(wire)
+        return wire.requests.map((r) => r.requestId)
+      })
+      assert.deepEqual(live.sort(), wireRequests.sort())
 
+
+      const noId = JSON.parse(assistant('missing', 93, 'end_turn', U2))
+      delete noId.message.id
+      await appendFile(transcriptPath, JSON.stringify(noId) + '\n')
+      const skip = await adapter.handleHook(await makeCtx(dir, 'PostToolUse', stdin, rtStore))
+      assert.equal(skip.realtime?.length ?? 0, 0)
       // 4. Verify runner script 3-second cooldown on burst PostToolUse invocations.
       const counterFile = path.join(dir, 'pulse-count.log')
       const stampFile = path.join(dir, 'pulse.ts')
@@ -655,4 +676,92 @@ describe('ClaudeCodeHarnessAdapter', () => {
       await rm(dir, { recursive: true, force: true })
     }
   })
+})
+
+it('keeps a pending question in one turn across a short or multi-week wait and ignores wall duration', () => {
+  for (const wait of [10, 7200, 35 * 86400]) {
+    const before = [
+      prompt('approval', 0, 1),
+      JSON.stringify({ type: 'api-request', id: 'api1', timestamp: at(0) }),
+      assistant('first', 180, 'tool_use', U1, {
+        requestRef: 'api1',
+        message: {
+          id: 'first',
+          stop_reason: 'tool_use',
+          usage: U1,
+          content: [{ type: 'tool_use', id: 'x', name: 'AskUserQuestion' }],
+        },
+      }),
+    ]
+    const pending = extractTurnsFromTranscript(parseTranscriptContent(before.join('\n')), {
+      ...OPTS,
+      finalizeLastTurn: true,
+    })
+    assert.equal(pending.pendingTurns, 1)
+    assert.equal(pending.highestReportedLineIndex, null)
+    const lines = [
+      ...before,
+      toolResult(180 + wait),
+      JSON.stringify({ type: 'api-request', id: 'api2', timestamp: at(180 + wait) }),
+      assistant('last', 300 + wait, 'end_turn', U2, { requestRef: 'api2' }),
+      turnDuration(300 + wait, (300 + wait) * 1000),
+    ]
+    const result = extractTurnsFromTranscript(parseTranscriptContent(lines.join('\n')), OPTS)
+    assert.equal(result.turns.length, 1)
+    const turn = result.turns[0]!
+    assert.equal(turn.startedAt, at(0))
+    assert.equal(turn.endedAt, at(300 + wait))
+    assert.equal(turn.durationMs, 300_000)
+    assert.equal(turn.durationSource, 'derived')
+    assert.deepEqual(
+      turn.requests.map((req) => req.durationMs),
+      [180_000, 120_000]
+    )
+  }
+})
+
+it('counts evidenced automatic backoff separately from a silent API request', () => {
+  const lines = [
+    prompt('retry', 0, 1),
+    JSON.stringify({
+      type: 'system',
+      subtype: 'api_error',
+      retryInMs: 2_400_000,
+      timestamp: at(0),
+    }),
+    JSON.stringify({ type: 'api-request', id: 'r', timestamp: at(2400) }),
+    assistant('response', 2760, 'end_turn', U2, { requestRef: 'r' }),
+    turnDuration(2760, 5000),
+  ]
+  const [turn] = extractTurnsFromTranscript(parseTranscriptContent(lines.join('\n')), OPTS).turns
+  assert.equal(turn?.durationMs, 2_760_000)
+  assert.equal(turn?.durationSource, 'derived')
+  assert.equal(turn?.requests[0]?.durationMs, 360_000)
+})
+
+it('estimates consecutive short inferences before their own tool dispatches', () => {
+  const dispatch = (id: string, sec: number) =>
+    assistant(id, sec, 'tool_use', U1, {
+      message: {
+        id,
+        usage: U1,
+        stop_reason: 'tool_use',
+        content: [{ type: 'tool_use', id: 'x', name: 'Bash' }],
+      },
+    })
+  const lines = [
+    prompt('short', 0, 1),
+    dispatch('a', 2),
+    toolResult(3),
+    dispatch('b', 5),
+    toolResult(6),
+    assistant('last', 8, 'end_turn', U2),
+  ]
+  const [turn] = extractTurnsFromTranscript(parseTranscriptContent(lines.join('\n')), OPTS).turns
+  assert.deepEqual(
+    turn?.requests.map((req) => req.durationMs),
+    [2000, 2000, 2000]
+  )
+  assert.equal(turn?.durationMs, 8000)
+  assert.equal(turn?.durationSource, 'estimated')
 })

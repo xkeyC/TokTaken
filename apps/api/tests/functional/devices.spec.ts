@@ -1,3 +1,4 @@
+import { wire } from '#tests/helpers/wire'
 import { randomUUID } from 'node:crypto'
 import app from '@adonisjs/core/services/app'
 import db from '@adonisjs/lucid/services/db'
@@ -237,14 +238,15 @@ test.group('Devices CRUD & Key Lifecycle API (PostgreSQL functional)', (group) =
     createdDeviceIds.push(second.device.id)
 
     const ingestPayload = (turnId: string) => ({
-      sessionId: `sess-purge-${suffix}`,
-      turnId,
+      identityVersion: 2 as const,
+      sessionId: wire(`sess-purge-${suffix}`),
+      turnId: wire(turnId),
       harness: 'claude-code',
       endedAt: new Date().toISOString(),
       durationMs: 1200,
       requests: [
         {
-          requestId: `${turnId}-req-1`,
+          requestId: wire(`${turnId}-req-1`),
           model: 'claude-sonnet-4-6',
           type: 'main' as const,
           durationMs: 1200,

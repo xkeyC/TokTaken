@@ -1,3 +1,4 @@
+import { transformPulseToV2, transformTurnToV2 } from '@toktaken/harness-core'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { existsSync } from 'node:fs'
@@ -210,7 +211,8 @@ describe('@toktaken/harness-codex', () => {
     assert.equal(turn.harnessVersion, '0.171.0')
     assert.equal(turn.sessionId, 'sess-codex-app-1')
     assert.equal(turn.turnId, 'sess-codex-app-1:turn-1')
-    assert.equal(turn.durationMs, 11550)
+    assert.equal(turn.durationMs, 9500) // two request estimates, no inferred tool or idle tail
+    assert.equal(turn.durationSource, 'estimated')
     assert.equal(turn.status, 'completed')
     assert.equal(turn.requests.length, 2)
     assert.equal(turn.requests[0]?.model, 'gpt-6.2-sol')
@@ -278,7 +280,7 @@ describe('@toktaken/harness-codex', () => {
     assert.equal(extracted.turns.length, 1)
     assert.equal(extracted.turns[0]?.harness, 'codex-cli')
     assert.equal(extracted.turns[0]?.status, 'cancelled')
-    assert.equal(extracted.turns[0]?.durationMs, 4000)
+    assert.equal(extracted.turns[0]?.durationMs, 3000)
     assert.equal(extracted.turns[0]?.requests.length, 1)
     assert.equal(extracted.turns[0]?.requests[0]?.usage.inputTokens, 1000)
     assert.equal(extracted.turns[0]?.requests[0]?.usage.cacheReadTokens, 3000)
@@ -546,8 +548,32 @@ describe('@toktaken/harness-codex', () => {
       assert.equal(pulse2.realtime?.[0]?.requests[0]?.requestId, `${sid}:resp_rt_2`)
       assert.equal(pulse2.realtime?.[0]?.requests[0]?.model, 'gpt-6.2-sol')
       assert.equal(pulse2.realtime?.[0]?.requests[0]?.inputTokens, 2500)
+      const mask = Buffer.alloc(32)
+      const wireRequests = extractTurnsFromRollout(await parseRolloutFile(rolloutPath), { finalizeLastTurn: true }).turns.flatMap((turn) => {
+        const result = transformTurnToV2(turn, mask)
+        assert.ok(result.ok)
+        return result.payload.requests.map((r) => r.requestId)
+      })
+      const live = [pulse1, pulse2].flatMap((p) => {
+        const wire = transformPulseToV2(p.realtime![0]!, mask)
+        assert.ok(wire)
+        return wire.requests.map((r) => r.requestId)
+      })
+      assert.deepEqual(live.sort(), wireRequests.sort())
+
 
       // Verify runner script 3-second cooldown on burst PostToolUse calls.
+      await realtimeCursorStore.setMany(adapter.id, pulse2.realtimeCursorUpdates ?? [])
+      await appendFile(rolloutPath, [
+        { type: 'token_usage_record', payload: { usage: { input_tokens: 321, output_tokens: 12 } } },
+        { type: 'event_msg', payload: { type: 'token_count', info: { last_token_usage: { input_tokens: 15, output_tokens: 3 } } } },
+      ].map((line) => JSON.stringify(line)).join('\n') + '\n')
+      const skipped = await adapter.handleHook({
+        event: 'PostToolUse', rawStdin: JSON.stringify({ session_id: sid, transcript_path: rolloutPath }),
+        cliCommand: { nodePath: process.execPath, cliEntryPath: path.join(tmpDir, 'bin.js') },
+        config: dummyConfig, cursorStore, realtimeCursorStore, logger: noopLogger, now: new Date(),
+      })
+      assert.equal(skipped.realtime?.length ?? 0, 0)
       const counterFile = path.join(tmpDir, 'codex-pulse-count.log')
       const stampFile = path.join(tmpDir, 'codex-pulse.ts')
       const fakeCli = path.join(tmpDir, 'count-cli.js')
@@ -1136,4 +1162,92 @@ it('keeps an active Windows turn open despite stale mtime and discovers updates 
   assert.equal(second.turns.length, 1)
   assert.equal(second.turns[0]?.turnId, 'test:t')
   assert.equal(second.turns[0]?.requests.length, 2)
+})
+
+it('retains timed items and call IDs in streamed files, and excludes only the approving branch', async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'codex-timing-'))
+  try {
+    const time = Date.parse('2026-01-01T00:00:00Z')
+    const line = (ms: number, type: string, payload: object) =>
+      JSON.stringify({ timestamp: new Date(time + ms).toISOString(), type, payload })
+    const event = (ms: number, type: string, payload: object = {}) =>
+      line(ms, 'event_msg', { type, turn_id: 't', ...payload })
+    const raw = [
+      event(0, 'task_started'),
+      line(0, 'response_item', { type: 'function_call', name: 'shell', call_id: 'a' }),
+      event(180000, 'exec_approval_request', { call_id: 'a' }),
+      event(190000, 'item_completed', {
+        item: { type: 'McpToolCall', id: 'b' },
+        started_at_ms: time + 180000,
+        completed_at_ms: time + 190000,
+      }),
+      event(7380000, 'exec_command_begin', { call_id: 'a' }),
+      line(7500000, 'response_item', {
+        type: 'function_call_output',
+        call_id: 'a',
+        output: 'private',
+      }),
+      line(7500000, 'token_usage_record', { turn_id: 't', usage: { input_tokens: 1 } }),
+      event(7500000, 'task_complete', { duration_ms: 7500000 }),
+    ].join('\n')
+    const file = path.join(dir, 'turn.jsonl')
+    await writeFile(file, raw)
+    const streamed = await parseRolloutFile(file)
+    assert.ok(!JSON.stringify(streamed).includes('private'))
+    const { turns } = extractTurnsFromRollout(streamed)
+    assert.deepEqual(turns, extractTurnsFromRollout(parseRolloutContent(raw)).turns)
+    assert.equal(turns.length, 1)
+    assert.equal(turns[0]?.durationMs, 310000)
+    assert.equal(turns[0]?.durationSource, 'derived')
+    assert.equal(turns[0]?.requests[0]?.durationMs, 0)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+it('counts a silent 40-minute CommandExecution and ignores an unverified native total', () => {
+  const t = Date.parse('2026-01-01T00:00:00Z')
+  const ts = (ms: number) => new Date(t + ms).toISOString()
+  const { turns } = extractTurnsFromRollout([
+    {
+      index: 0,
+      entry: {
+        type: 'event_msg',
+        timestamp: ts(0),
+        payload: { type: 'task_started', turn_id: 't' },
+      },
+    },
+    {
+      index: 1,
+      entry: {
+        type: 'event_msg',
+        timestamp: ts(2400000),
+        payload: {
+          type: 'item_completed',
+          item: { type: 'CommandExecution', id: 'a' },
+          started_at_ms: t,
+          completed_at_ms: t + 2400000,
+        },
+      },
+    },
+    {
+      index: 2,
+      entry: {
+        type: 'token_usage_record',
+        timestamp: ts(2400000),
+        payload: { turn_id: 't', usage: { input_tokens: 1 } },
+      },
+    },
+    {
+      index: 3,
+      entry: {
+        type: 'event_msg',
+        timestamp: ts(2400000),
+        payload: { type: 'task_complete', turn_id: 't', duration_ms: 42 },
+      },
+    },
+  ])
+  assert.equal(turns[0]?.durationMs, 2400000)
+  assert.equal(turns[0]?.durationSource, 'derived')
+  assert.equal(turns[0]?.requests[0]?.durationMs, 0)
 })

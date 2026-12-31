@@ -17,7 +17,7 @@ export default class TelemetryIngestController {
       throw new InvalidDeviceKeyException()
     }
 
-    const payload = await request.validateUsing(ingestRealtimeValidator)
+    const payload = await request.validateUsing(ingestRealtimeValidator, { data: request.body() })
     this.telemetryIngestService.ingestRealtime(payload, authenticatedDevice)
     return response.noContent()
   }
@@ -27,7 +27,7 @@ export default class TelemetryIngestController {
       throw new InvalidDeviceKeyException()
     }
 
-    const payload = await request.validateUsing(ingestTurnValidator)
+    const payload = await request.validateUsing(ingestTurnValidator, { data: request.body() })
     const result = await this.telemetryIngestService.ingestTurn(payload, authenticatedDevice)
     const httpStatus = result.duplicate ? 200 : 201
     response.status(httpStatus)
@@ -39,7 +39,7 @@ export default class TelemetryIngestController {
       throw new InvalidDeviceKeyException()
     }
 
-    const payload = await request.validateUsing(ingestTurnBatchValidator)
+    const payload = await request.validateUsing(ingestTurnBatchValidator, { data: request.body() })
     const result = await this.telemetryIngestService.ingestTurnBatch(payload, authenticatedDevice)
     const httpStatus = result.acceptedTurns > 0 ? 201 : 200
     response.status(httpStatus)

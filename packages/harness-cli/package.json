@@ -1,6 +1,6 @@
 {
   "name": "@toktaken/harness-cli",
-  "version": "0.3.2",
+  "version": "0.4.0",
   "description": "TokTaken Harness Telemetry Reporter CLI",
   "type": "module",
   "main": "./dist/index.js",
@@ -40,6 +40,8 @@
     "@toktaken/harness-claude-code": "workspace:*",
     "@toktaken/harness-codex": "workspace:*",
     "@toktaken/harness-core": "workspace:*",
+    "@toktaken/harness-deepseek": "workspace:*",
+    "@toktaken/harness-openclaw": "workspace:*",
     "@toktaken/harness-opencode": "workspace:*",
     "@toktaken/harness-pi": "workspace:*",
     "@toktaken/shared": "workspace:*"

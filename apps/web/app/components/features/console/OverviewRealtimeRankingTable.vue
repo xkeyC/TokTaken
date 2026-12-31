@@ -3,46 +3,52 @@ import type {
   OverviewRealtimeRankingDimension,
   OverviewRealtimeRankings,
   OverviewRealtimeRankingStat,
+  WireId,
 } from '@toktaken/shared'
 import type { RealtimeMetric } from '~/lib/overview-charts'
 import { computed, ref, watch } from 'vue'
 import {
   buildRealtimeRankingRows,
-  REALTIME_DIMENSION_OPTIONS_ORG,
   REALTIME_DIMENSION_OPTIONS_PERSONAL,
   REALTIME_STAT_OPTIONS,
 } from '~/lib/overview-charts'
 
-const props = defineProps<{
-  rankings: OverviewRealtimeRankings
-  metric: RealtimeMetric
-  scope: 'personal' | 'organization'
+const props = withDefaults(
+  defineProps<{
+    rankings: OverviewRealtimeRankings
+    projectNames?: Record<string, string>
+    metric: RealtimeMetric
+    scope: 'personal' | 'organization'
+  }>(),
+  {
+    projectNames: undefined,
+  }
+)
+
+const emit = defineEmits<{
+  editProject: [projectId: WireId]
 }>()
 
-const dimension = ref<OverviewRealtimeRankingDimension>(
-  props.scope === 'organization' ? 'member' : 'device'
+const personalDimension = ref<OverviewRealtimeRankingDimension>('device')
+const dimension = computed(() =>
+  props.scope === 'organization' ? 'member' : personalDimension.value
 )
 const stat = ref<OverviewRealtimeRankingStat>('latest')
 
 watch(
   () => props.scope,
-  (scope) => {
-    if (scope === 'organization' && dimension.value === 'device') {
-      dimension.value = 'member'
-    } else if (scope === 'personal' && dimension.value === 'member') {
-      dimension.value = 'device'
-    }
-  }
-)
-
-const dimensionOptions = computed(() =>
-  props.scope === 'organization'
-    ? REALTIME_DIMENSION_OPTIONS_ORG
-    : REALTIME_DIMENSION_OPTIONS_PERSONAL
+  () => { personalDimension.value = 'device' },
+  { flush: 'sync' }
 )
 
 const rows = computed(() =>
-  buildRealtimeRankingRows(props.rankings, dimension.value, stat.value, props.metric)
+  buildRealtimeRankingRows(
+    props.rankings,
+    dimension.value,
+    stat.value,
+    props.metric,
+    props.scope === 'personal' ? props.projectNames : undefined
+  )
 )
 
 const emptyText = computed(() => {
@@ -57,10 +63,14 @@ const emptyText = computed(() => {
     <div
       class="flex items-center justify-between gap-2 border-b border-(--md-sys-color-outline-variant) pb-1.5"
     >
+      <span v-if="scope === 'organization'" class="text-xs font-medium text-muted-foreground">
+        按成员
+      </span>
       <MenuSelect
-        v-model="dimension"
+        v-else
+        v-model="personalDimension"
         label="排行维度"
-        :options="dimensionOptions"
+        :options="REALTIME_DIMENSION_OPTIONS_PERSONAL"
         align="start"
         trigger-variant="header"
       />
@@ -82,14 +92,26 @@ const emptyText = computed(() => {
         <li
           v-for="(row, index) in rows"
           :key="row.key"
-          class="relative flex h-[34px] items-center justify-between gap-3"
+          class="relative flex h-[34px] items-center justify-between gap-2"
         >
-          <span
-            class="min-w-0 truncate text-sm font-medium text-foreground"
-            :title="row.label"
-          >
-            {{ row.label }}
-          </span>
+          <div class="flex min-w-0 flex-1 items-center gap-1">
+            <span
+              class="min-w-0 truncate text-sm font-medium text-foreground"
+              :title="row.label"
+            >
+              {{ row.label }}
+            </span>
+            <button
+              v-if="scope === 'personal' && row.projectId"
+              type="button"
+              class="inline-flex size-6 shrink-0 items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-(--md-sys-color-surface-container-high) hover:text-foreground"
+              :aria-label="`编辑「${row.label}」备注`"
+              title="编辑备注"
+              @click="emit('editProject', row.projectId)"
+            >
+              <GoogleIcon name="edit" :size="15" />
+            </button>
+          </div>
           <span
             class="ds-num shrink-0 text-sm text-foreground"
             :title="row.detailTitle"

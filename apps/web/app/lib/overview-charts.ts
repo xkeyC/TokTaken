@@ -6,8 +6,11 @@ import type {
   OverviewRealtimeRankingStat,
   OverviewTrendPoint,
   OverviewTrendRange,
+  WireId,
 } from '@toktaken/shared'
+import { isWireId } from '@toktaken/shared'
 import { computeNiceYAxis } from '~/lib/chart-geometry'
+import { disambiguateProjectLabels, formatProjectDisplayName } from '~/lib/personal-projects'
 import {
   formatAxisCount,
   formatCompactTokens,
@@ -424,14 +427,6 @@ export const REALTIME_DIMENSION_OPTIONS_PERSONAL: ReadonlyArray<{
   { value: 'project', label: '按项目' },
 ]
 
-export const REALTIME_DIMENSION_OPTIONS_ORG: ReadonlyArray<{
-  value: OverviewRealtimeRankingDimension
-  label: string
-}> = [
-  { value: 'member', label: '按成员' },
-  { value: 'project', label: '按项目' },
-]
-
 export const REALTIME_STAT_OPTIONS: ReadonlyArray<{
   value: OverviewRealtimeRankingStat
   label: string
@@ -444,6 +439,7 @@ export const REALTIME_STAT_OPTIONS: ReadonlyArray<{
 export interface OverviewRealtimeRankingRow {
   key: string
   label: string
+  projectId: WireId | null
   value: number
   formattedValue: string
   barPercent: number
@@ -473,7 +469,8 @@ export function buildRealtimeRankingRows(
   rankings: OverviewRealtimeRankings | undefined,
   dimension: OverviewRealtimeRankingDimension,
   stat: OverviewRealtimeRankingStat,
-  metric: RealtimeMetric
+  metric: RealtimeMetric,
+  projectNames?: Record<string, string>
 ): OverviewRealtimeRankingRow[] {
   const source =
     dimension === 'project'
@@ -482,9 +479,32 @@ export function buildRealtimeRankingRows(
         ? (rankings?.members ?? [])
         : (rankings?.devices ?? [])
 
+  const resolvedLabels =
+    dimension === 'project'
+      ? disambiguateProjectLabels(
+          source.map((item) => ({
+            projectId: item.key,
+            label: formatProjectDisplayName(item.key, {
+              displayName: projectNames?.[item.key] || item.label,
+            }),
+          }))
+        )
+      : null
+
+  const labelOf = (item: OverviewRealtimeRankingItem): string => {
+    if (dimension !== 'project') return item.label
+    return (
+      resolvedLabels?.get(item.key) ??
+      formatProjectDisplayName(item.key, {
+        displayName: projectNames?.[item.key] || item.label,
+      })
+    )
+  }
+
   const scored = source
     .map((item) => ({
       item,
+      resolvedLabel: labelOf(item),
       value: readRankingStatValue(item, stat, metric),
     }))
     .sort((a, b) => {
@@ -492,12 +512,13 @@ export function buildRealtimeRankingRows(
       if (b.item.lastBucketStart !== a.item.lastBucketStart) {
         return b.item.lastBucketStart.localeCompare(a.item.lastBucketStart)
       }
-      return a.item.label.localeCompare(b.item.label)
+      // Renaming a project must not reorder equal rows.
+      return a.item.key < b.item.key ? -1 : a.item.key > b.item.key ? 1 : 0
     })
 
   const total = scored.reduce((sum, entry) => sum + Math.max(0, entry.value), 0)
 
-  return scored.map(({ item, value }) => {
+  return scored.map(({ item, resolvedLabel, value }) => {
     const barPercent =
       total > 0 && value > 0 ? Math.max(2, Math.min(100, (value / total) * 100)) : 0
     const latestStr = formatRankingMetricValue(
@@ -515,7 +536,8 @@ export function buildRealtimeRankingRows(
 
     return {
       key: item.key,
-      label: item.label,
+      label: resolvedLabel,
+      projectId: dimension === 'project' && isWireId(item.key) ? item.key : null,
       value,
       formattedValue: formatRankingMetricValue(value, metric),
       barPercent,

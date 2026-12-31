@@ -149,6 +149,10 @@ export interface CliUi {
     text: string,
     indent?: number
   ): string
+  note(
+    items: readonly string[],
+    options?: { title?: string; padTop?: boolean; padBottom?: boolean }
+  ): string
 }
 
 export function resolveCardOuterWidth(explicitWidth?: number, columns?: number): number {
@@ -314,6 +318,69 @@ export function wrapAndPadAnsiLines(
   return lines
 }
 
+/**
+ * Wraps plain text to fit within `maxWidth` display columns without breaking ASCII
+ * identifiers mid-word or stranding closing/separator punctuation at line start.
+ */
+export function wrapPlainTextSmart(text: string, maxWidth: number): string[] {
+  const safeMax = Math.max(8, maxWidth)
+  if (!text) return ['']
+  if (displayWidth(text) <= safeMax) return [text]
+
+  const NO_LINE_START = new Set(['、', '，', '。', '；', '：', '）', ')', ']', '》', '”', '’', ',', '.', ';', ':'])
+  const rawTokens = text.match(/[A-Za-z0-9._:/-]+|\s+|./gu) ?? [text]
+  const tokens: string[] = []
+  for (const token of rawTokens) {
+    if (NO_LINE_START.has(token) && tokens.length > 0 && !/^\s+$/.test(tokens[tokens.length - 1]!)) {
+      tokens[tokens.length - 1] += token
+    } else {
+      tokens.push(token)
+    }
+  }
+
+  const lines: string[] = []
+  let current = ''
+  let currentWidth = 0
+
+  const pushLine = () => {
+    lines.push(current.trimEnd())
+    current = ''
+    currentWidth = 0
+  }
+
+  for (const token of tokens) {
+    const isSpace = /^\s+$/.test(token)
+    if (isSpace && currentWidth === 0) continue
+
+    const w = displayWidth(token)
+    if (currentWidth > 0 && currentWidth + w > safeMax) {
+      pushLine()
+      if (isSpace) continue
+    }
+
+    if (w <= safeMax) {
+      current += token
+      currentWidth += w
+      continue
+    }
+
+    // Single token wider than line budget: hard-break cleanly by character width.
+    for (const ch of token) {
+      const cw = charDisplayWidth(ch)
+      if (currentWidth > 0 && currentWidth + cw > safeMax) {
+        pushLine()
+      }
+      current += ch
+      currentWidth += cw
+    }
+  }
+
+  if (current.length > 0 || lines.length === 0) {
+    lines.push(current.trimEnd())
+  }
+  return lines
+}
+
 export function formatFramedRow(
   useColor: boolean,
   outerWidth: number,
@@ -349,8 +416,8 @@ export function formatFramedHeader(
 
   if (styledRightHint) {
     const hintWidth = displayWidth(styledRightHint)
-    if (titleWidth + hintWidth + 8 <= outerWidth) {
-      const middleDashes = Math.max(2, outerWidth - titleWidth - hintWidth - 7)
+    if (titleWidth + hintWidth + 10 <= outerWidth) {
+      const middleDashes = outerWidth - titleWidth - hintWidth - 8
       return `  ${paintDim(`${corner}─`)} ${safeTitle} ${paintDim('─'.repeat(middleDashes))} ${styledRightHint} ${paintDim(`─${endCorner}`)}`
     }
   }
@@ -564,6 +631,42 @@ export function createCliUi(options: CliUiOptions = {}): CliUi {
         case 'muted':
           return row(`${leftPad}${paint(ANSI.dim, '○')} ${paint(ANSI.dim, text)}`, contIndent)
       }
+    },
+
+    note(
+      items: readonly string[],
+      noteOptions: { title?: string; padTop?: boolean; padBottom?: boolean } = {}
+    ): string {
+      const innerWidth = Math.max(10, outerWidth - 6)
+      const rail = paint(ANSI.dim, '▎')
+      const out: string[] = []
+
+      if (noteOptions.padTop !== false) {
+        out.push(row())
+      }
+
+      if (noteOptions.title) {
+        const titleBudget = Math.max(10, innerWidth - 6)
+        for (const line of wrapPlainTextSmart(noteOptions.title, titleBudget)) {
+          out.push(row(`    ${rail} ${paint(ANSI.dim, line)}`))
+        }
+      }
+
+      const useBullets = items.length > 1
+      const itemBudget = Math.max(10, innerWidth - (useBullets ? 8 : 6))
+      for (const item of items) {
+        const wrapped = wrapPlainTextSmart(item, itemBudget)
+        for (const [idx, line] of wrapped.entries()) {
+          const prefix = useBullets ? (idx === 0 ? '· ' : '  ') : ''
+          out.push(row(`    ${rail} ${paint(ANSI.dim, `${prefix}${line}`)}`))
+        }
+      }
+
+      if (noteOptions.padBottom !== false) {
+        out.push(row())
+      }
+
+      return out.join('\n')
     },
   }
 }
