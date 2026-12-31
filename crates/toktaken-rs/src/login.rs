@@ -172,7 +172,7 @@ mod tests {
 
     fn login(dir: &Path, polls: Vec<(u16, Value)>) -> (Result<(), String>, Arc<Mutex<Vec<Value>>>) {
         let (url, seen) = serve(polls);
-        let config = Config { upstreams: Vec::new(), disabled: false, config_dir: dir.into(), state_dir: dir.into() };
+        let config = Config::empty(dir);
         (run(&config, Some(url), |_| {}), seen)
     }
 

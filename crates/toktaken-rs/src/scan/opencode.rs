@@ -9,7 +9,8 @@ use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OpenFlags, Row, ToSql};
 use serde_json::{Map, Value, json};
 
-use super::{BinaryVersion, Ctx, Job, MAX_FALLBACK_DURATION_MS, MAX_REQUEST_DURATION_MS, Output, Unit, span, stat};
+use super::{BinaryVersion, Ctx, Job, Output, Unit, stat};
+use crate::activity::{Activity, elapsed};
 use crate::config::{env_text, home};
 use crate::jsonl::{count, number, text};
 use crate::model::{Request, Turn, Usage, tag};
@@ -45,10 +46,15 @@ pub fn column_text(row: &Row, i: usize) -> Option<String> {
 
 fn column_ms(row: &Row, i: usize) -> Option<i64> {
     match row.get_ref(i).ok()? {
-        ValueRef::Integer(n) => Some(n),
-        ValueRef::Real(n) => Some(n as i64),
+        ValueRef::Integer(n) => timestamp(Some(&n.into())),
+        ValueRef::Real(n) => timestamp(Some(&n.into())),
         _ => None,
     }
+}
+
+/// Whole milliseconds up to the year 9999.
+fn timestamp(v: Option<&Value>) -> Option<i64> {
+    number(v).filter(|n| n.fract() == 0.0 && *n > 0.0 && *n < 253_402_300_800_000.0).map(|n| n as i64)
 }
 
 fn column_json(row: &Row, i: usize) -> Value {
@@ -65,8 +71,25 @@ struct Session {
     version: Option<String>,
     agent: Option<String>,
     model: Value,
-    updated: Option<i64>,
-    idle: bool,
+    idle_at: Option<i64>,
+    outcome: Option<String>,
+}
+
+struct Tool {
+    id: String,
+    name: String,
+    start: i64,
+    end: Option<i64>,
+}
+
+fn read_tool(part: &Value) -> Option<Tool> {
+    let time = &part["state"]["time"];
+    Some(Tool {
+        id: part["callID"].as_str().filter(|_| part["type"] == "tool")?.to_owned(),
+        name: part["tool"].as_str()?.to_owned(),
+        start: timestamp(time.get("start"))?,
+        end: timestamp(time.get("end")),
+    })
 }
 
 struct Message {
@@ -83,6 +106,14 @@ struct Message {
     error_type: Option<String>,
     outcome: Option<String>,
     tokens: Value,
+    tools: Vec<Tool>,
+}
+
+impl Message {
+    /// The model will not continue after this message.
+    fn is_final(&self) -> bool {
+        matches!(self.finish.as_deref(), Some("stop" | "length" | "error" | "content-filter" | "unknown"))
+    }
 }
 
 fn read(db: &Connection, ctx: &Ctx) -> rusqlite::Result<Vec<(Session, Vec<Message>)>> {
@@ -94,10 +125,13 @@ fn read(db: &Connection, ctx: &Ctx) -> rusqlite::Result<Vec<(Session, Vec<Messag
     if !v2 && !(tables.contains("session") && tables.contains("message")) {
         return Ok(Vec::new());
     }
-    let (table, extra) =
-        if v2 { ("session_v2", ", agent, model, time_idle") } else { ("session", ", NULL, NULL, NULL") };
+    let (table, extra) = if v2 {
+        ("session_v2", ", agent, model, time_idle, idle_outcome")
+    } else {
+        ("session", ", NULL, NULL, NULL, NULL")
+    };
     let sql = format!(
-        "SELECT id, parent_id, directory, version, time_created, time_updated{extra} FROM {table}
+        "SELECT id, parent_id, directory, version{extra} FROM {table}
          WHERE (?1 IS NULL OR id = ?1) AND (?2 IS NULL OR time_updated >= ?2) ORDER BY time_created ASC"
     );
     let params: [&dyn ToSql; 2] = [&ctx.session, &ctx.since_ms];
@@ -109,10 +143,10 @@ fn read(db: &Connection, ctx: &Ctx) -> rusqlite::Result<Vec<(Session, Vec<Messag
                 parent_id: column_text(r, 1),
                 directory: column_text(r, 2),
                 version: column_text(r, 3),
-                updated: column_ms(r, 5).or(column_ms(r, 4)),
-                agent: column_text(r, 6),
-                model: column_json(r, 7),
-                idle: column_ms(r, 8).is_some_and(|t| t != 0),
+                agent: column_text(r, 4),
+                model: column_json(r, 5),
+                idle_at: column_ms(r, 6),
+                outcome: column_text(r, 7),
             })
         })?
         .collect::<Result<_, _>>()?;
@@ -126,7 +160,7 @@ fn read(db: &Connection, ctx: &Ctx) -> rusqlite::Result<Vec<(Session, Vec<Messag
 }
 
 fn time(data: &Value, key: &str) -> Option<i64> {
-    number(data["time"].get(key)).map(|n| n as i64)
+    timestamp(data["time"].get(key))
 }
 
 fn read_v2(db: &Connection, session: &str) -> rusqlite::Result<Vec<Message>> {
@@ -149,6 +183,7 @@ fn read_v2(db: &Connection, session: &str) -> rusqlite::Result<Vec<Message>> {
             error_type: text(d["error"].get("type")),
             outcome: text(d.get("outcome")),
             tokens: d["tokens"].clone(),
+            tools: d["parts"].as_array().into_iter().flatten().filter_map(read_tool).collect(),
         })
     })?
     .collect()
@@ -157,14 +192,18 @@ fn read_v2(db: &Connection, session: &str) -> rusqlite::Result<Vec<Message>> {
 fn read_v1(db: &Connection, session: &str, has_parts: bool) -> rusqlite::Result<Vec<Message>> {
     // Older messages only carry usage on their `step-finish` parts.
     let mut parts: HashMap<String, Value> = HashMap::new();
+    let mut tools: HashMap<String, Vec<Tool>> = HashMap::new();
     if has_parts {
-        let mut stmt = db.prepare_cached("SELECT message_id, data FROM part WHERE session_id = ?")?;
+        let mut stmt =
+            db.prepare_cached("SELECT message_id, data FROM part WHERE session_id = ? ORDER BY time_created ASC")?;
         let mut rows = stmt.query([session])?;
         while let Some(r) = rows.next()? {
             let d = column_json(r, 1);
             if d["type"] == "step-finish" && d["tokens"].is_object() {
                 let slot = parts.entry(r.get(0)?).or_default();
                 *slot = add_tokens(slot, &d["tokens"]);
+            } else if let Some(tool) = read_tool(&d) {
+                tools.entry(r.get(0)?).or_default().push(tool);
             }
         }
     }
@@ -177,13 +216,14 @@ fn read_v1(db: &Connection, session: &str, has_parts: bool) -> rusqlite::Result<
         let field = |k: &str| text(d.get(k)).or_else(|| text(d["model"].get(k)));
         let tokens = if d["tokens"].is_object() { d["tokens"].clone() } else { parts.remove(&id).unwrap_or_default() };
         let (model, provider) = (field("modelID"), field("providerID"));
+        let tools = tools.remove(&id).unwrap_or_default();
         Ok(Message {
             id,
             kind: d["role"].as_str().unwrap_or("unknown").to_owned(),
             seq: 0,
             created: time(&d, "created").or(column_ms(r, 1)),
             completed: time(&d, "completed"),
-            streamed: None,
+            streamed: time(&d, "streamed"),
             agent: text(d.get("agent")).or_else(|| text(d.get("mode"))),
             model: if model.is_some() || provider.is_some() {
                 json!({"id": model, "providerID": provider})
@@ -195,6 +235,7 @@ fn read_v1(db: &Connection, session: &str, has_parts: bool) -> rusqlite::Result<
             error_type: text(d["error"].get("name")),
             outcome: None,
             tokens,
+            tools,
         })
     })?
     .enumerate()
@@ -227,6 +268,17 @@ struct Segment<'a> {
     requests: Vec<&'a Message>,
 }
 
+impl Segment<'_> {
+    /// A session also counts as idle while a question is unanswered.
+    fn awaits_tool(&self) -> bool {
+        !matches!(self.outcome, Some("failed" | "interrupted"))
+            && self
+                .requests
+                .last()
+                .is_some_and(|m| !m.failed && !m.is_final() && m.tools.iter().any(|t| t.end.is_none()))
+    }
+}
+
 fn segment(messages: &[Message]) -> Vec<Segment<'_>> {
     let mut out: Vec<Segment> = Vec::new();
     for m in messages {
@@ -247,8 +299,7 @@ fn segment(messages: &[Message]) -> Vec<Segment<'_>> {
         cur.last_seq = cur.last_seq.max(m.seq);
         if billed {
             cur.requests.push(m);
-            cur.settled |=
-                matches!(m.finish.as_deref(), Some("stop" | "length" | "error" | "content-filter" | "unknown"));
+            cur.settled |= m.is_final();
         } else if m.kind == "idle" {
             cur.settled = true;
             cur.idle_at = m.created.or(cur.idle_at);
@@ -267,28 +318,31 @@ pub fn scan(path: &Path, ctx: &Ctx) -> Output {
         .collect();
     let known = |p: &Path| (!ctx.include_reported).then(|| ctx.state.get(p.to_str()?)).flatten();
     let cursors = ctx.cursors.get(HARNESS).map_or(0, |c| c.len()) as i64;
-    if files.iter().all(|(p, s)| known(p).is_some_and(|k| !k.pending && k.same_file(s) && k.cursor <= cursors)) {
+    if files.iter().all(|(p, s)| known(p).is_some_and(|k| k.same_file(s) && k.cursor <= cursors)) {
         out.unchanged = 1;
         return out;
     }
     let Ok(sessions) = open_readonly(path).and_then(|db| read(&db, ctx)) else { return out };
 
-    let mut pending = false;
     for (session, messages) in &sessions {
         out.scanned += 1;
         let after = ctx.after(HARNESS, &session.id);
-        let finalize = session.idle || session.updated.is_some_and(|t| t > 0 && ctx.is_idle(t));
-        let segments = segment(messages);
+        let mut segments = segment(messages);
+        if let Some(s) = segments.last_mut() {
+            let finished = s.requests.last().and_then(|m| m.completed.or(m.created));
+            if let Some(idle_at) = session.idle_at.filter(|idle| finished.is_some_and(|f| *idle >= f)) {
+                s.settled = true;
+                s.idle_at.get_or_insert(idle_at);
+                s.outcome = s.outcome.or(session.outcome.as_deref());
+            }
+        }
         let (mut highest, mut last_turn) = (None, None);
         for (i, s) in segments.iter().enumerate() {
-            let is_last = i + 1 == segments.len();
-            let settled = s.settled || (is_last && session.idle);
-            if is_last && !finalize && !settled {
-                pending = true;
+            if i + 1 == segments.len() && (!s.settled || s.awaits_tool()) {
                 break;
             }
             let fresh: Vec<&Message> = s.requests.iter().copied().filter(|m| m.seq > after).collect();
-            if (!fresh.is_empty() || settled) && s.last_seq > after {
+            if (!fresh.is_empty() || s.settled) && s.last_seq > after {
                 highest = highest.max(Some(s.last_seq));
             }
             if !fresh.is_empty() {
@@ -306,7 +360,7 @@ pub fn scan(path: &Path, ctx: &Ctx) -> Output {
         known.extend(out.cursors.iter().map(|c| &c.key));
         let total = known.len() as i64;
         for (p, s) in files {
-            out.file(&p, FileState { pending, cursor: total, ..s });
+            out.file(&p, FileState { cursor: total, ..s });
         }
     }
     out
@@ -316,16 +370,26 @@ fn build_turn(session: &Session, s: &Segment, fresh: &[&Message]) -> Turn {
     let (first, last) = (fresh[0], fresh[fresh.len() - 1]);
     let continuation = fresh.len() < s.requests.len();
     let base_id = format!("{}:{}", session.id, s.anchor_id);
-    let near = |from: i64, to: i64| to >= from && to - from <= MAX_FALLBACK_DURATION_MS;
-    let started_at =
-        s.started_at.filter(|u| !continuation && first.created.is_none_or(|c| near(*u, c))).or(first.created);
-    let finished = last.completed.or(last.streamed).or(last.created);
-    let ended_at = s.idle_at.filter(|i| finished.is_none_or(|f| near(f, *i))).or(finished);
-    let requests: Vec<Request> = fresh.iter().enumerate().map(|(i, m)| build_request(session, m, i as u64)).collect();
-    let duration = span(started_at, ended_at)
-        .filter(|d| *d > 0 && *d <= MAX_FALLBACK_DURATION_MS)
-        .map(|d| d as u64)
-        .unwrap_or_else(|| requests.iter().map(|r| r.duration_ms).sum());
+    let started_at = s.started_at.filter(|_| !continuation).or(first.created);
+    let mut activity = Activity::default();
+    let mut ended_at = s.idle_at.or(started_at);
+    for m in fresh {
+        ended_at = ended_at.max(m.completed.or(m.streamed).or(m.created));
+        for t in &m.tools {
+            activity.start_tool(&t.id, Some(t.start), t.name == "question");
+            if t.end.is_some() {
+                activity.end_tool(&t.id, t.end, None, false);
+            }
+            ended_at = ended_at.max(t.end.or(Some(t.start)));
+        }
+        let inference_end = inference_end(m);
+        if elapsed(m.created, inference_end) == 0 {
+            activity.mark_incomplete();
+        }
+        activity.work(m.created, inference_end.or(m.streamed), &m.id);
+    }
+    let (duration_ms, duration_source) = activity.duration(started_at, ended_at);
+    let requests = fresh.iter().enumerate().map(|(i, m)| build_request(session, m, i as u64)).collect();
     let outcome = s.outcome.map(str::to_lowercase);
     let status = if outcome.as_deref() == Some("interrupted") || last.error_type.as_deref() == Some("aborted") {
         "cancelled"
@@ -345,12 +409,19 @@ fn build_turn(session: &Session, s: &Segment, fresh: &[&Message]) -> Turn {
         project_key: project_key(&[], session.directory.as_deref()),
         status: Some(status.into()),
         started_at: started_at.map(to_iso),
-        ended_at: ended_at.or(started_at).map(to_iso).unwrap_or_default(),
-        duration_ms: duration,
+        ended_at: ended_at.map(to_iso).unwrap_or_default(),
+        duration_ms,
+        duration_source,
         requests,
         tags,
         ..Default::default()
     }
+}
+
+/// A message can stay open while its tools run, but the model is done once it calls the first one.
+fn inference_end(m: &Message) -> Option<i64> {
+    let dispatched = m.tools.iter().map(|t| t.start).filter(|start| *start >= m.created.unwrap_or(0));
+    dispatched.chain(m.completed).min()
 }
 
 fn build_request(session: &Session, m: &Message, sequence: u64) -> Request {
@@ -362,6 +433,7 @@ fn build_request(session: &Session, m: &Message, sequence: u64) -> Request {
         raw_provider.as_deref().and_then(canonical_provider),
         variant.as_deref(),
     );
+    let (duration, ttft) = (elapsed(m.created, inference_end(m)), elapsed(m.created, m.streamed));
     let subagent = session.parent_id.is_some();
     let mut tags = Map::new();
     tag(&mut tags, "agent", m.agent.as_deref());
@@ -395,8 +467,8 @@ fn build_request(session: &Session, m: &Message, sequence: u64) -> Request {
         }),
         streaming: Some(true),
         started_at: m.created.map(to_iso),
-        duration_ms: span(m.created, m.completed.or(m.streamed)).filter(|d| *d <= MAX_REQUEST_DURATION_MS).unwrap_or(0)
-            as u64,
+        ttft_ms: (ttft > 0 && (duration == 0 || ttft <= duration)).then_some(ttft as u64),
+        duration_ms: duration as u64,
         usage: map_usage(&m.tokens),
         tags,
         ..Default::default()
@@ -466,18 +538,18 @@ mod tests {
         db.execute_batch(
             r#"CREATE TABLE session (id TEXT, parent_id TEXT, directory TEXT, version TEXT, time_created INT, time_updated INT);
                CREATE TABLE message (id TEXT, session_id TEXT, time_created INT, data TEXT);
-               CREATE TABLE part (message_id TEXT, session_id TEXT, data TEXT);
+               CREATE TABLE part (message_id TEXT, session_id TEXT, data TEXT, time_created INT);
                INSERT INTO session VALUES ('s', NULL, '/nope/p', '1.0.0', 1000, 2000);
                INSERT INTO message VALUES ('u', 's', 1000, '{"role":"user"}');
                INSERT INTO message VALUES ('a', 's', 1500, '{"role":"assistant","modelID":"gpt-9","providerID":"openai","time":{"created":1500,"completed":2500},"finish":"stop"}');
-               INSERT INTO part VALUES ('a', 's', '{"type":"step-finish","tokens":{"input":1,"output":2,"reasoning":3,"cache":{"read":4}}}');
-               INSERT INTO part VALUES ('a', 's', '{"type":"step-finish","tokens":{"input":1}}');"#,
+               INSERT INTO part VALUES ('a', 's', '{"type":"step-finish","tokens":{"input":1,"output":2,"reasoning":3,"cache":{"read":4}}}', 1);
+               INSERT INTO part VALUES ('a', 's', '{"type":"step-finish","tokens":{"input":1}}', 2);"#,
         )
         .unwrap();
         let mut ctx = ctx();
         let out = scan(&path, &ctx);
         let t = &out.turns[0];
-        assert_eq!((t.turn_id.as_str(), t.duration_ms), ("s:u", 1500));
+        assert_eq!((t.turn_id.as_str(), t.duration_ms), ("s:u", 1000));
         let u = &t.requests[0].usage;
         assert_eq!(
             (u.input_tokens, u.output_tokens, u.reasoning_tokens, u.cache_read_tokens),
@@ -491,5 +563,40 @@ mod tests {
         assert_eq!(out.turns[0].turn_id, "s:u:cont:3");
         ctx.cursors.clear();
         assert_eq!(scan(&path, &ctx).turns[0].requests.len(), 2);
+    }
+
+    #[test]
+    fn an_open_question_keeps_the_turn_open_and_its_wait_does_not_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("opencode.db");
+        let db = Connection::open(&path).unwrap();
+        let part = |end: &str| {
+            format!(r#"{{"type":"tool","callID":"q","tool":"question","state":{{"time":{{"start":3000{end}}}}}}}"#)
+        };
+        let message = |parts: &str| {
+            format!(
+                r#"{{"time":{{"created":1000,"streamed":1200}},"tokens":{{"input":1}},"finish":"tool-calls","parts":[{parts}]}}"#
+            )
+        };
+        db.execute_batch(&format!(
+            r#"CREATE TABLE session_v2 (id TEXT, parent_id TEXT, directory TEXT, version TEXT, agent TEXT, model TEXT,
+                 time_created INT, time_updated INT, time_idle INT, idle_outcome TEXT);
+               CREATE TABLE session_message (id TEXT, session_id TEXT, type TEXT, seq INT, time_created INT, data TEXT);
+               INSERT INTO session_v2 VALUES ('s', NULL, '/nope/p', '2.0.0', NULL, NULL, 1000, 2000, 4000, NULL);
+               INSERT INTO session_message VALUES ('u', 's', 'user', 1, 1000, '{{}}');
+               INSERT INTO session_message VALUES ('a', 's', 'assistant', 2, 1000, '{}');"#,
+            message(&part(""))
+        ))
+        .unwrap();
+        let mut ctx = ctx();
+        let out = scan(&path, &ctx);
+        assert!(out.turns.is_empty() && out.cursors.is_empty());
+        commit(&mut ctx, HARNESS, &out);
+
+        db.execute("UPDATE session_message SET data = ? WHERE id = 'a'", [message(&part(r#","end":60000"#))]).unwrap();
+        db.execute("UPDATE session_v2 SET time_idle = 61000", []).unwrap();
+        let t = &scan(&path, &ctx).turns[0];
+        assert_eq!((t.duration_ms, t.duration_source), (2000, "derived"));
+        assert_eq!((t.requests[0].duration_ms, t.requests[0].ttft_ms), (2000, Some(200)));
     }
 }

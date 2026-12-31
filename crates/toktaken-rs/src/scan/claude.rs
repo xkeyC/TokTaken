@@ -1,6 +1,7 @@
 //! Claude Code: `~/.claude/projects/<project>/<session>.jsonl` plus
 //! `<session>/subagents/agent-<id>.jsonl`.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -9,7 +10,8 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
-use super::{Ctx, Job, MAX_REQUEST_DURATION_MS, Output, Unit, list_dir, round, span, stat, stem};
+use super::{Ctx, Job, Output, Unit, list_dir, stat, stem};
+use crate::activity::{Activity, elapsed, estimate_gap};
 use crate::jsonl::{Raw, count, for_each_line, parse_line, text};
 use crate::model::{CacheWriteTier, Request, Turn, Usage, tag};
 use crate::normalize::{normalize_model, project_key, sha256_hex};
@@ -141,10 +143,17 @@ struct Entry<'a> {
     effort: Raw<'a>,
     #[serde(borrow, default)]
     per_turn_effort: Raw<'a>,
+    /// Of an `api-request` entry; responses name it in `request_ref`.
     #[serde(borrow, default)]
-    duration_ms: Raw<'a>,
+    id: Raw<'a>,
     #[serde(borrow, default)]
-    turn_position: Raw<'a>,
+    request_ref: Raw<'a>,
+    #[serde(borrow, default)]
+    retry_in_ms: Raw<'a>,
+    #[serde(borrow, default)]
+    permission_decision: Raw<'a>,
+    #[serde(borrow, default, rename = "sourceToolUseID")]
+    source_tool_use_id: Raw<'a>,
     #[serde(borrow, default)]
     tool_use_result: Raw<'a>,
     #[serde(borrow, default)]
@@ -172,25 +181,37 @@ enum UserEntry {
     Other,
 }
 
-fn classify_user(e: &Entry) -> UserEntry {
-    #[derive(Deserialize)]
-    struct Block<'a> {
-        #[serde(borrow, default, rename = "type")]
-        kind: Raw<'a>,
-        #[serde(borrow, default)]
-        text: Raw<'a>,
-    }
+#[derive(Deserialize)]
+struct Block<'a> {
+    #[serde(borrow, default, rename = "type")]
+    kind: Raw<'a>,
+    #[serde(borrow, default)]
+    text: Raw<'a>,
+    #[serde(borrow, default)]
+    id: Raw<'a>,
+    #[serde(borrow, default)]
+    name: Raw<'a>,
+    #[serde(borrow, default)]
+    tool_use_id: Raw<'a>,
+}
+
+/// `None` unless the content is an array.
+fn blocks(content: Raw) -> Option<Vec<Block>> {
+    let items = serde_json::from_str::<Vec<Raw>>(content.0.filter(|raw| raw.starts_with('['))?).ok()?;
+    let objects = items.iter().filter_map(|b| b.0.filter(|raw| raw.starts_with('{')));
+    Some(objects.filter_map(|raw| serde_json::from_str(raw).ok()).collect())
+}
+
+fn classify_user(e: &Entry, blocks: Option<&[Block]>) -> UserEntry {
     if e.is_meta.is_true() || e.is_compact_summary.is_true() || e.tool_use_result.present() {
         return UserEntry::Other;
     }
-    let content = e.message.as_ref().map(|m| m.content).unwrap_or_default();
     let body;
-    if let Some(s) = content.str() {
+    if let Some(s) = e.message.as_ref().and_then(|m| m.content.str()) {
         body = s.into_owned();
-    } else if let Some(blocks) = content.0.and_then(|raw| serde_json::from_str::<Vec<Raw>>(raw).ok()) {
+    } else if let Some(blocks) = blocks {
         let (mut parts, mut image) = (Vec::new(), false);
-        for block in blocks.iter().filter_map(|b| b.0.filter(|r| r.starts_with('{'))) {
-            let Ok(block) = serde_json::from_str::<Block>(block) else { continue };
+        for block in blocks {
             match block.kind.str().as_deref() {
                 Some("tool_result") => return UserEntry::Other,
                 Some("image") => image = true,
@@ -233,11 +254,20 @@ struct Draft {
     last_ts: Option<i64>,
     /// Timestamp of the entry before this request: the prompt or the last tool result.
     prev_ts: Option<i64>,
+    /// When the request was sent, if recorded.
+    api_start: Option<i64>,
     model: Option<String>,
     usage: Option<Box<str>>,
     stop_reason: Option<String>,
     effort: Option<String>,
     sidechain: bool,
+}
+
+impl Draft {
+    fn started_at(&self) -> Option<i64> {
+        let gap = estimate_gap(self.prev_ts, self.start_ts) > 0;
+        self.api_start.or(if gap { self.prev_ts } else { self.start_ts })
+    }
 }
 
 struct Segment {
@@ -252,12 +282,12 @@ struct Segment {
     end_ts: Option<i64>,
     requests: Vec<Draft>,
     by_key: HashMap<String, usize>,
-    duration_ms: Option<i64>,
+    activity: Activity,
+    api_requests: HashMap<String, i64>,
     has_duration: bool,
     cancelled: bool,
     errored: bool,
     agent_ids: Vec<String>,
-    turn_index: Option<f64>,
 }
 
 impl Segment {
@@ -284,7 +314,7 @@ struct Segmenter<'a> {
 }
 
 impl Segmenter<'_> {
-    fn open(&mut self, line: i64, offset: u64, uuid: Option<String>, ts: Option<i64>, turn_index: Option<f64>) {
+    fn open(&mut self, line: i64, offset: u64, uuid: Option<String>, ts: Option<i64>) {
         self.segments.push(Segment {
             anchor_line: line,
             anchor_offset: offset,
@@ -296,12 +326,12 @@ impl Segmenter<'_> {
             end_ts: None,
             requests: Vec::new(),
             by_key: HashMap::new(),
-            duration_ms: None,
+            activity: Activity::default(),
+            api_requests: HashMap::new(),
             has_duration: false,
             cancelled: false,
             errored: false,
             agent_ids: Vec::new(),
-            turn_index,
         });
     }
 
@@ -319,6 +349,10 @@ impl Segmenter<'_> {
         }
         let ts = e.timestamp.str().and_then(|t| parse_iso(&t));
         match e.kind.str().as_deref() {
+            Some("api-request") if !self.segments.is_empty() && ts.is_some() && e.id.text().is_some() => {
+                let cur = self.segments.last_mut().expect("just checked");
+                cur.api_requests.extend(e.id.str().map(|id| id.into_owned()).zip(ts));
+            }
             Some("user") => self.user(line, offset, e, ts),
             Some("assistant") => self.assistant(line, offset, e, ts),
             Some("system") => {
@@ -326,10 +360,12 @@ impl Segmenter<'_> {
                 cur.last_line = line;
                 if e.subtype.str().as_deref() == Some("turn_duration") {
                     cur.has_duration = true;
-                    if let Some(ms) = e.duration_ms.num() {
-                        cur.duration_ms = Some(round(ms).max(0));
-                    }
                     cur.end_ts = ts.or(cur.end_ts);
+                } else if e.subtype.str().as_deref() == Some("api_error") && ts.is_some() && e.retry_in_ms.present() {
+                    let retry_at = ts.map(|ts| ts + e.retry_in_ms.num().unwrap_or(0.0) as i64);
+                    cur.activity.work(ts, retry_at, "retry");
+                    // The scheduled pause is not part of the next request.
+                    self.last_ts = None;
                 }
             }
             _ => {
@@ -341,19 +377,29 @@ impl Segmenter<'_> {
     }
 
     fn user(&mut self, line: i64, offset: u64, e: &Entry, ts: Option<i64>) {
-        let kind = classify_user(e);
+        let blocks = e.message.as_ref().and_then(|m| blocks(m.content));
+        let kind = classify_user(e, blocks.as_deref());
         let sidechain_in_main = !self.subagent && e.is_sidechain.is_true();
         if kind == UserEntry::Prompt && !sidechain_in_main {
-            let turn_index = member(e.turn_position, "turnIndex").and_then(|v| v.as_f64());
-            let same_turn = turn_index.is_some() && self.segments.last().is_some_and(|c| c.turn_index == turn_index);
-            if !same_turn {
-                self.open(line, offset, e.uuid.str().map(|s| s.into_owned()), ts, turn_index);
-                self.last_ts = ts.or(self.last_ts);
-                return;
-            }
+            self.open(line, offset, e.uuid.str().map(|s| s.into_owned()), ts);
+            self.last_ts = ts;
+            return;
         }
         if let Some(cur) = self.segments.last_mut() {
             cur.cancelled |= kind == UserEntry::Interrupt;
+            let human = member(e.permission_decision, "source").is_some_and(|s| s == "user");
+            let results = blocks.iter().flatten().filter(|b| b.kind.str().as_deref() == Some("tool_result"));
+            let mut ids: Vec<Cow<str>> = e.source_tool_use_id.str().filter(|id| !id.is_empty()).into_iter().collect();
+            ids.extend(results.filter_map(|b| b.tool_use_id.str()));
+            for (i, id) in ids.iter().enumerate() {
+                if !ids[..i].contains(id) {
+                    cur.activity.end_tool(id, ts, None, human);
+                }
+            }
+            if human {
+                // When the question was asked is not recorded.
+                cur.activity.mark_incomplete();
+            }
             if let Some(id) = text(member(e.tool_use_result, "agentId").as_ref())
                 && !cur.agent_ids.contains(&id)
             {
@@ -368,9 +414,9 @@ impl Segmenter<'_> {
     fn assistant(&mut self, line: i64, offset: u64, e: &Entry, ts: Option<i64>) {
         let Some(m) = &e.message else { return };
         if self.segments.is_empty() {
-            self.open(line, offset, e.uuid.str().map(|s| s.into_owned()), ts, None);
+            self.open(line, offset, e.uuid.str().map(|s| s.into_owned()), ts);
         }
-        let prev_ts = self.last_ts;
+        let before = self.last_ts;
         self.last_ts = ts.or(self.last_ts);
         let cur = self.segments.last_mut().expect("opened above");
         cur.last_line = line;
@@ -378,6 +424,16 @@ impl Segmenter<'_> {
         if model.as_deref() == Some("<synthetic>") || e.is_api_error_message.is_true() {
             cur.errored = true;
             return;
+        }
+        // Only tools already pending before this response can obscure its start.
+        let prev_ts = if cur.activity.pending() { None } else { before };
+        if m.content.0.is_some_and(|raw| raw.contains("tool_use")) {
+            for block in blocks(m.content).iter().flatten().filter(|b| b.kind.str().as_deref() == Some("tool_use")) {
+                let human = matches!(block.name.str().as_deref(), Some("AskUserQuestion" | "ExitPlanMode"));
+                if let Some(id) = block.id.str() {
+                    cur.activity.start_tool(&id, ts, human);
+                }
+            }
         }
         // A later billed request means the earlier API error was recovered from.
         cur.errored = false;
@@ -403,6 +459,7 @@ impl Segmenter<'_> {
                 start_ts: ts,
                 last_ts: ts,
                 prev_ts,
+                api_start: e.request_ref.str().and_then(|id| cur.api_requests.get(&*id).copied()),
                 model,
                 usage,
                 stop_reason,
@@ -493,12 +550,10 @@ fn scan_file(ctx: &Ctx, path: &Path, kind: &Kind, session_id: &str, inherited: &
         version: version.clone(),
     };
     let after = ctx.after(HARNESS, &key);
-    let finalize = ctx.is_idle(state.mtime_ms());
     let (mut turns, mut highest) = (Vec::new(), None);
     for (i, s) in seg.segments.iter().enumerate() {
         let settled = s.settled();
-        if i + 1 == seg.segments.len() && !finalize && !settled {
-            state.pending = true;
+        if i + 1 == seg.segments.len() && !settled {
             break;
         }
         let fresh: Vec<&Draft> = s.requests.iter().filter(|r| r.first_line > after).collect();
@@ -539,12 +594,23 @@ impl Build<'_> {
     fn turn(&self, s: &Segment, fresh: &[&Draft], base_id: String, after: i64) -> Turn {
         let (first, last) = (fresh[0], fresh[fresh.len() - 1]);
         let continuation = s.requests.iter().any(|r| r.first_line <= after);
-        let started_at = if continuation { first.prev_ts.or(first.start_ts) } else { s.started_at };
+        let started_at = if continuation { first.api_start.or(first.prev_ts).or(first.start_ts) } else { s.started_at };
         let ended_at = s.end_ts.max(last.last_ts).max(s.last_other_ts);
-        let duration = match s.duration_ms {
-            Some(exact) if !continuation => exact,
-            _ => span(started_at, ended_at).unwrap_or(0),
-        };
+        let mut activity = s.activity.clone();
+        for d in fresh {
+            let line = d.first_line.to_string();
+            let branch = d.message_id.as_deref().unwrap_or(&line);
+            activity.work(d.api_start.or(d.start_ts), d.last_ts, branch);
+            if d.api_start.is_none() {
+                let request_start = d.started_at();
+                if request_start != d.start_ts {
+                    activity.estimate(request_start, d.start_ts, branch);
+                } else if elapsed(request_start, d.last_ts) == 0 {
+                    activity.mark_incomplete();
+                }
+            }
+        }
+        let (duration_ms, duration_source) = activity.duration(started_at, ended_at);
         let status = if s.cancelled {
             "cancelled"
         } else if s.errored {
@@ -553,11 +619,10 @@ impl Build<'_> {
             "completed"
         };
         let mut tags = Map::new();
-        let (transcript, agent, parent) = match self.kind {
-            Kind::Main => ("main", None, None),
-            Kind::Subagent { id, parent_turn_id, .. } => ("subagent", Some(id.as_str()), parent_turn_id.clone()),
+        let (agent, parent) = match self.kind {
+            Kind::Main => (None, None),
+            Kind::Subagent { id, parent_turn_id, .. } => (Some(id.as_str()), parent_turn_id.clone()),
         };
-        tag(&mut tags, "transcript", Some(transcript));
         tag(&mut tags, "agentId", agent);
         Turn {
             session_id: self.session_id.to_owned(),
@@ -569,16 +634,18 @@ impl Build<'_> {
             status: Some(status.into()),
             started_at: started_at.map(to_iso),
             ended_at: ended_at.map(to_iso).unwrap_or_default(),
-            duration_ms: duration as u64,
+            duration_ms,
+            duration_source,
             requests: fresh.iter().enumerate().map(|(i, d)| self.request(d, i as u64)).collect(),
             tags,
+            ..Default::default()
         }
     }
 
     fn request(&self, d: &Draft, sequence: u64) -> Request {
         let usage: Value = d.usage.as_deref().and_then(|u| serde_json::from_str(u).ok()).unwrap_or_default();
         let model = normalize_model(d.model.as_deref().unwrap_or("unknown"), None, d.effort.as_deref());
-        let started_at = d.prev_ts.or(d.start_ts);
+        let started_at = d.started_at();
         let (kind, role) = match self.kind {
             Kind::Subagent { id, .. } if id.starts_with("acompact") => ("compact", None),
             Kind::Subagent { role, .. } => ("subagent", role.clone()),
@@ -606,7 +673,7 @@ impl Build<'_> {
             }),
             streaming: Some(true),
             started_at: started_at.map(to_iso),
-            duration_ms: span(started_at, d.last_ts).unwrap_or(0).min(MAX_REQUEST_DURATION_MS) as u64,
+            duration_ms: elapsed(started_at, d.last_ts) as u64,
             usage: map_usage(&usage),
             tags,
             ..Default::default()
@@ -685,7 +752,6 @@ mod tests {
         assert_eq!(out.turns.iter().map(|t| t.turn_id.as_str()).collect::<Vec<_>>(), ["s:u1"]);
         assert_eq!((out.turns[0].duration_ms, out.turns[0].requests.len()), (2000, 1));
         assert_eq!(out.turns[0].requests[0].usage.cache_write_tiers, [CacheWriteTier { ttl_seconds: 300, tokens: 3 }]);
-        assert!(out.files[0].1.pending);
         assert_eq!(out.files[0].1.resume.as_ref().unwrap().line, 3);
         commit(&mut ctx, HARNESS, &out);
 
@@ -751,6 +817,21 @@ mod tests {
     }
 
     #[test]
+    fn waiting_for_an_answer_is_not_work() {
+        let (_dir, s) = setup();
+        let ask = r#"[{"type":"tool_use","id":"q","name":"AskUserQuestion"}]"#;
+        let answer = r#"{"type":"user","sessionId":"s","timestamp":"2026-01-01T00:00:50.000Z","message":{"content":[{"type":"tool_result","tool_use_id":"q"}]}}"#;
+        let asked = [user("u1", 1), assistant("a", 3, "\"tool_use\"").replace("[]", ask)];
+        append(&s.path, &asked);
+        let out = scan(&s, &ctx());
+        assert!(out.turns.is_empty());
+        append(&s.path, &[format!("{answer}\n"), assistant("b", 52, "null"), assistant("b", 53, "\"end_turn\"")]);
+        let t = &scan(&s, &ctx()).turns[0];
+        assert_eq!((t.duration_ms, t.duration_source), (5000, "estimated"));
+        assert_eq!(t.requests.iter().map(|r| r.duration_ms).collect::<Vec<_>>(), [2000, 3000]);
+    }
+
+    #[test]
     fn links_subagents_to_the_launching_turn() {
         let (dir, mut s) = setup();
         let sub = dir.path().join("agent-x1.jsonl");
@@ -798,7 +879,7 @@ mod tests {
     fn classifies_user_entries() {
         let kind = |line: &str| {
             let e: Entry = serde_json::from_str(line).unwrap();
-            classify_user(&e)
+            classify_user(&e, e.message.as_ref().and_then(|m| blocks(m.content)).as_deref())
         };
         assert!(kind(r#"{"message":{"content":[{"type":"text","text":"go"}]}}"#) == UserEntry::Prompt);
         assert!(kind(r#"{"message":{"content":[{"type":"image"}]}}"#) == UserEntry::Prompt);

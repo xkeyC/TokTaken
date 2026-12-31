@@ -15,20 +15,13 @@ use std::time::{Duration, Instant};
 
 use crate::config::{env_text, home};
 use crate::model::Turn;
-use crate::normalize::{absolute, sanitize, split_oversized};
+use crate::normalize::{absolute, sanitize};
 use crate::store::{Cursor, FileState, ScanState};
 use crate::time::parse_iso;
 
 pub const HARNESSES: [&str; 5] = ["antigravity-cli", "claude-code", "codex", "pi", "opencode"];
 
-/// A transcript untouched for this long is finished even without an end-of-turn marker.
-const IDLE_FINALIZE_MS: i64 = 10 * 60_000;
-/// Timestamp-derived durations above this are treated as unknown (docs/telemetry-duration.md).
-const MAX_FALLBACK_DURATION_MS: i64 = 30 * 60_000;
-const MAX_REQUEST_DURATION_MS: i64 = 60 * 60_000;
-
 pub struct Ctx {
-    pub now_ms: i64,
     pub since_ms: Option<i64>,
     pub session: Option<String>,
     pub data_dir: Option<PathBuf>,
@@ -56,7 +49,7 @@ impl Ctx {
     }
 
     fn unchanged(&self, path: &Path, now: &FileState, harness: &str, key: &str) -> bool {
-        self.previous(path, harness, key).is_some_and(|s| !s.pending && s.same_file(now))
+        self.previous(path, harness, key).is_some_and(|s| s.same_file(now))
     }
 
     fn before_since(&self, stat: &FileState) -> bool {
@@ -65,10 +58,6 @@ impl Ctx {
 
     fn wants_session(&self, id: &str) -> bool {
         self.session.as_deref().is_none_or(|s| s == id)
-    }
-
-    fn is_idle(&self, last_activity_ms: i64) -> bool {
-        self.now_ms - last_activity_ms > IDLE_FINALIZE_MS
     }
 
     fn root(&self, env: &str, fallback: &[&str], sub: &str) -> PathBuf {
@@ -154,7 +143,7 @@ pub fn run(unit: &Unit, ctx: &Ctx) -> Output {
         out.turns.retain(|t| parse_iso(&t.ended_at).is_none_or(|end| end >= since));
         out.partial = out.turns.len() != before;
     }
-    out.turns = out.turns.into_iter().map(sanitize).flat_map(split_oversized).collect();
+    out.turns = out.turns.into_iter().map(sanitize).collect();
     out
 }
 
@@ -201,11 +190,6 @@ fn stem<'a>(path: &'a Path, suffix: &str) -> Option<&'a str> {
 
 fn round(ms: f64) -> i64 {
     (ms + 0.5).floor() as i64
-}
-
-/// `to - from` when both are known and in order.
-fn span(from: Option<i64>, to: Option<i64>) -> Option<i64> {
-    Some(to? - from?).filter(|d| *d >= 0)
 }
 
 /// `<binary> --version` output, resolved at most once per harness and only when a changed
@@ -280,7 +264,6 @@ mod tests {
 
     pub fn ctx() -> Ctx {
         Ctx {
-            now_ms: crate::time::now_ms(),
             since_ms: None,
             session: None,
             data_dir: None,

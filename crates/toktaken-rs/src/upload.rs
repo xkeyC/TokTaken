@@ -4,14 +4,19 @@
 //! neighbours. A failing batch is therefore split until the culprit is alone. Only a run of
 //! failures with no success in between is treated as an outage.
 
+use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use flate2::Compression;
+use flate2::write::GzEncoder;
+use serde::Deserialize;
 use serde_json::Value;
 
 use crate::config::Upstream;
+use crate::mask::Mask;
 use crate::store::Delivery;
 
 pub const MAX_BATCH_TURNS: usize = 100;
@@ -22,12 +27,29 @@ pub const WORKERS: usize = 4;
 /// Must exceed the splits needed to isolate one turn (log2 of the batch size) per worker.
 const MAX_FAILURE_STREAK: u32 = 32;
 const TIMEOUT: Duration = Duration::from_secs(60);
+/// Total time one batch may wait for the rate limit before the rest is left for the next run.
+const MAX_THROTTLED: Duration = Duration::from_secs(600);
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// One serialized turn, tagged with the work it belongs to.
 pub struct Item {
     pub owner: usize,
     pub json: Vec<u8>,
+    ids: Ids,
+}
+
+/// Identifies a turn in an acknowledgement.
+#[derive(Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+struct Ids {
+    session_id: String,
+    turn_id: String,
+}
+
+impl Item {
+    pub fn new(owner: usize, json: Vec<u8>) -> serde_json::Result<Self> {
+        Ok(Item { owner, ids: serde_json::from_slice(&json)?, json })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -45,16 +67,23 @@ enum Failure {
     Batch { message: String, permanent: bool },
     /// Worth repeating unchanged after a pause.
     Transient { message: String, retry_after: Option<Duration>, splittable: bool },
+    /// The device sends too fast; nothing is wrong with the batch.
+    Throttled { message: String, retry_after: Option<Duration> },
     /// Every other request would fail too.
     Fatal(String),
 }
 
 pub struct Client {
     pub name: String,
+    /// Local id of the upstream, naming its spool entries.
+    pub id: String,
+    pub mask: Mask,
     url: String,
     key: String,
     agent: ureq::Agent,
     backoff: Duration,
+    /// No request may start earlier than this. Shared, as the limit applies to all workers.
+    resume_at: Mutex<Option<Instant>>,
     down: AtomicBool,
     health: Mutex<Health>,
 }
@@ -67,7 +96,7 @@ struct Health {
 }
 
 impl Client {
-    pub fn new(upstream: &Upstream, key: &str) -> Self {
+    pub fn new(upstream: &Upstream, id: &str, key: &str, mask: Mask) -> Self {
         let agent = ureq::Agent::config_builder()
             .timeout_global(Some(TIMEOUT))
             .timeout_connect(Some(Duration::from_secs(10)))
@@ -79,10 +108,13 @@ impl Client {
             .into();
         Client {
             name: upstream.name.clone(),
+            id: id.to_owned(),
+            mask,
             url: format!("{}/api/v1/ingest/turns/batch", upstream.api_url),
             key: key.to_owned(),
             agent,
             backoff: Duration::from_secs(1),
+            resume_at: Mutex::default(),
             down: AtomicBool::new(false),
             health: Mutex::default(),
         }
@@ -124,7 +156,13 @@ impl Client {
     /// Delivers every item, reporting each exactly once.
     pub fn deliver(&self, items: &[Arc<Item>], report: &mut dyn FnMut(&Arc<Item>, Outcome)) {
         let mut attempt = 0;
+        let mut throttled = Duration::ZERO;
         while !self.is_down() && !items.is_empty() {
+            let resume_at = *self.resume_at.lock().unwrap();
+            if let Some(pause) = resume_at.and_then(|at| at.checked_duration_since(Instant::now())) {
+                thread::sleep(pause);
+                continue;
+            }
             match self.post(items) {
                 Ok(results) => {
                     self.succeeded();
@@ -134,6 +172,16 @@ impl Client {
                     return;
                 }
                 Err(Failure::Fatal(message)) => self.give_up(message),
+                Err(Failure::Throttled { message, retry_after }) => {
+                    let pause = retry_after.unwrap_or(self.backoff).max(Duration::from_millis(1));
+                    throttled += pause;
+                    if throttled > MAX_THROTTLED {
+                        self.give_up(message);
+                    } else {
+                        let mut at = self.resume_at.lock().unwrap();
+                        *at = (*at).max(Some(Instant::now() + pause));
+                    }
+                }
                 Err(Failure::Transient { message, retry_after, splittable }) => {
                     attempt += 1;
                     if attempt >= 2 && splittable {
@@ -184,15 +232,19 @@ impl Client {
             body.extend_from_slice(&item.json);
         }
         body.extend_from_slice(b"]}");
+        let mut gzip = GzEncoder::new(Vec::new(), Compression::fast());
+        let body = gzip.write_all(&body).and_then(|()| gzip.finish()).expect("writing to memory cannot fail");
 
         let sent = self
             .agent
             .post(&self.url)
             .header("authorization", format!("Bearer {}", self.key))
             .header("content-type", "application/json")
+            .header("content-encoding", "gzip")
             .header("accept", "application/json")
             .header("user-agent", concat!("toktaken-rs/", env!("CARGO_PKG_VERSION")))
             .header("x-toktaken-client-version", VERSION)
+            .header("x-toktaken-identity-version", "2")
             .send(&body[..]);
         let mut response = match sent {
             Ok(r) => r,
@@ -209,17 +261,24 @@ impl Client {
             .map(Duration::from_secs);
         let text = response.body_mut().read_to_string().unwrap_or_default();
         let json: Value = serde_json::from_str(&text).unwrap_or_default();
-        classify(status, &json, retry_after, items.len())
+        classify(status, &json, retry_after, items)
     }
 }
 
-fn classify(status: u16, json: &Value, retry_after: Option<Duration>, sent: usize) -> Result<Vec<Delivery>, Failure> {
+fn classify(
+    status: u16,
+    json: &Value,
+    retry_after: Option<Duration>,
+    sent: &[Arc<Item>],
+) -> Result<Vec<Delivery>, Failure> {
     let detail = json["error"]["message"].as_str().or(json["message"].as_str()).unwrap_or_default();
     let message = format!("HTTP {status} {detail}").trim_end().to_owned();
     match status {
         200..=299 => {
             // Anything but the ingest envelope (a proxy page, say) is not an acknowledgement.
-            let results = json["data"]["results"].as_array().filter(|r| r.len() == sent);
+            let acknowledged = |(r, item): (&Value, &Arc<Item>)| Ids::deserialize(r).is_ok_and(|ids| ids == item.ids);
+            let results = json["data"]["results"].as_array();
+            let results = results.filter(|r| r.len() == sent.len() && r.iter().zip(sent).all(acknowledged));
             let Some(results) = results else {
                 return Err(Failure::Fatal(format!("HTTP {status}: unexpected response body")));
             };
@@ -230,8 +289,12 @@ fn classify(status: u16, json: &Value, retry_after: Option<Duration>, sent: usiz
         }
         400 | 413 | 422 => Err(Failure::Batch { message, permanent: true }),
         408 | 502..=504 => Err(Failure::Transient { message, retry_after, splittable: true }),
-        429 => Err(Failure::Transient { message, retry_after, splittable: false }),
+        429 => {
+            let exact = json["error"]["retryAfterMs"].as_u64().map(Duration::from_millis);
+            Err(Failure::Throttled { message, retry_after: exact.or(retry_after) })
+        }
         500..=599 => Err(Failure::Batch { message, permanent: false }),
+        // Among others 426: the server no longer accepts this version.
         _ => Err(Failure::Fatal(message)),
     }
 }
@@ -295,19 +358,20 @@ pub mod tests {
                         }
                         let mut body = vec![0; len];
                         reader.read_exact(&mut body).unwrap();
-                        let body: Value = serde_json::from_slice(&body).unwrap();
-                        let ids: Vec<String> = body["turns"]
-                            .as_array()
-                            .unwrap()
-                            .iter()
-                            .map(|t| t["turnId"].as_str().unwrap().to_owned())
-                            .collect();
+                        let body: Value = serde_json::from_reader(flate2::read::GzDecoder::new(&body[..])).unwrap();
+                        let turns = body["turns"].as_array().unwrap().iter();
+                        let ids: Vec<String> =
+                            turns.clone().map(|t| t["turnId"].as_str().unwrap().to_owned()).collect();
                         let status = respond(&ids);
                         let out = if status == 200 {
                             let mut stored = stored.lock().unwrap();
-                            let results: Vec<Value> = ids
-                                .into_iter()
-                                .map(|id| serde_json::json!({"duplicate": !stored.insert(id)}))
+                            let results: Vec<Value> = turns
+                                .zip(ids)
+                                .map(|(t, id)| {
+                                    serde_json::json!({
+                                        "sessionId": t["sessionId"], "turnId": id, "duplicate": !stored.insert(id.clone())
+                                    })
+                                })
                                 .collect();
                             serde_json::json!({"data": {"results": results}}).to_string()
                         } else {
@@ -322,12 +386,16 @@ pub mod tests {
     }
 
     pub fn client(url: &str) -> Client {
-        let up = Upstream { name: "default".into(), api_url: url.into(), device_key: None, enabled: true };
-        Client { backoff: Duration::from_millis(1), ..Client::new(&up, "key") }
+        let up =
+            Upstream { name: "default".into(), api_url: url.into(), device_key: None, enabled: true, local_id: None };
+        let dir = tempfile::tempdir().unwrap();
+        let mask = Mask::load(dir.path(), "id").unwrap();
+        Client { backoff: Duration::from_millis(1), ..Client::new(&up, "id", "key", mask) }
     }
 
     fn items(n: usize) -> Vec<Arc<Item>> {
-        (0..n).map(|i| Arc::new(Item { owner: i, json: format!(r#"{{"turnId":"t{i}"}}"#).into_bytes() })).collect()
+        let json = |i| format!(r#"{{"sessionId":"s","turnId":"t{i}"}}"#).into_bytes();
+        (0..n).map(|i| Arc::new(Item::new(i, json(i)).unwrap())).collect()
     }
 
     fn run(c: &Client, n: usize) -> Vec<Outcome> {
@@ -369,7 +437,7 @@ pub mod tests {
 
     #[test]
     fn auth_and_wrong_endpoints_are_fatal_at_once() {
-        for status in [401, 403, 404, 302] {
+        for status in [401, 403, 404, 302, 426] {
             let (url, _) = serve(move |ids| {
                 assert_eq!(ids.len(), 5, "must not be split");
                 status
@@ -378,7 +446,11 @@ pub mod tests {
             assert!(run(&c, 5).iter().all(|o| *o == Outcome::Deferred));
             assert!(c.error().unwrap().contains(&status.to_string()));
         }
-        assert!(matches!(classify(200, &Value::Null, None, 1), Err(Failure::Fatal(_))));
+        let ack = |id| serde_json::json!({"data": {"results": [{"sessionId": "s", "turnId": id, "duplicate": true}]}});
+        assert_eq!(classify(200, &ack("t0"), None, &items(1)).unwrap(), [Delivery::Duplicate]);
+        for bad in [Value::Null, ack("t1")] {
+            assert!(matches!(classify(200, &bad, None, &items(1)), Err(Failure::Fatal(_))));
+        }
     }
 
     #[test]
@@ -387,7 +459,7 @@ pub mod tests {
         let (url, _) = serve(move |_| {
             let mut n = calls.lock().unwrap();
             *n += 1;
-            if *n <= 2 { 429 } else { 200 }
+            if *n <= 2 { 502 } else { 200 }
         });
         assert!(run(&client(&url), 3).iter().all(|o| *o == Outcome::Delivered(Delivery::Sent)));
         let c = client("http://127.0.0.1:1");
@@ -395,14 +467,30 @@ pub mod tests {
     }
 
     #[test]
+    fn rate_limits_are_waited_out_without_splitting() {
+        let calls = Mutex::new(0);
+        let (url, _) = serve(move |ids| {
+            assert_eq!(ids.len(), 3);
+            let mut n = calls.lock().unwrap();
+            *n += 1;
+            if *n <= 20 { 429 } else { 200 }
+        });
+        assert!(run(&client(&url), 3).iter().all(|o| *o == Outcome::Delivered(Delivery::Sent)));
+
+        let body = serde_json::json!({"error": {"retryAfterMs": 200}});
+        let limited = classify(429, &body, Some(Duration::from_secs(1)), &items(1));
+        assert!(matches!(limited, Err(Failure::Throttled { retry_after: Some(d), .. }) if d.as_millis() == 200));
+    }
+
+    #[test]
     fn batches_respect_both_limits() {
         let mut b = Batcher::default();
-        let big = |owner| Item { owner, json: vec![b'x'; MAX_BATCH_BYTES / 2 + 1] };
+        let item = |owner, json| Item { owner, json, ids: Ids { session_id: String::new(), turn_id: String::new() } };
+        let big = |owner| item(owner, vec![b'x'; MAX_BATCH_BYTES / 2 + 1]);
         assert!(b.push(big(0)).is_none());
         assert_eq!(b.push(big(1)).unwrap().len(), 1);
         b.take();
-        let sizes: Vec<usize> =
-            (0..250).filter_map(|i| b.push(Item { owner: i, json: vec![b'x'] })).map(|v| v.len()).collect();
+        let sizes: Vec<usize> = (0..250).filter_map(|i| b.push(item(i, vec![b'x']))).map(|v| v.len()).collect();
         assert_eq!((sizes, b.take().unwrap().len()), (vec![100, 100], 50));
     }
 }

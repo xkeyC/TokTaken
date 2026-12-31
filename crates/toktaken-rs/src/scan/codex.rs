@@ -8,9 +8,8 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
-use super::{
-    BinaryVersion, Ctx, Job, MAX_FALLBACK_DURATION_MS, MAX_REQUEST_DURATION_MS, Output, Unit, round, span, stat, walk,
-};
+use super::{BinaryVersion, Ctx, Job, Output, Unit, round, stat, walk};
+use crate::activity::{Activity, elapsed, estimate_gap};
 use crate::jsonl::{Raw, count, for_each_line, number, parse_line, text};
 use crate::model::{Request, Turn, Usage, tag};
 use crate::normalize::{normalize_model, project_key};
@@ -121,10 +120,120 @@ enum Event {
     Completed(Value),
     Aborted(Value),
     TokenCount(Value),
-    ItemCompleted,
     Usage(Value),
-    /// Any other line; only extends the running turn. Runs collapse to their last line.
+    /// A tool call or its result, as exchanged with the model.
+    Item(String, Item),
+    /// Any other message of the named or the running turn.
+    Message(Option<String>, Option<Observation>),
+    /// Any other line; only extends the running turn.
     Other,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Item {
+    Call { human: bool },
+    Output,
+    Other,
+}
+
+/// What an event says about when the turn was working or waiting.
+struct Observation {
+    kind: Observed,
+    call_id: Option<String>,
+    /// The model was producing output, so the next request does not start here.
+    inference: bool,
+}
+
+enum Observed {
+    Work(i64, i64),
+    Pause,
+    Begin,
+    End,
+    Nothing,
+}
+
+#[derive(Deserialize)]
+struct Payload<'a> {
+    #[serde(borrow, default, rename = "type")]
+    kind: Raw<'a>,
+    #[serde(borrow, default)]
+    turn_id: Raw<'a>,
+    #[serde(borrow, default)]
+    call_id: Raw<'a>,
+    #[serde(borrow, default)]
+    name: Raw<'a>,
+    #[serde(borrow, default)]
+    item: Raw<'a>,
+    #[serde(borrow, default)]
+    started_at_ms: Raw<'a>,
+    #[serde(borrow, default)]
+    completed_at_ms: Raw<'a>,
+}
+
+impl<'a> Payload<'a> {
+    fn parse(raw: Raw<'a>) -> Option<Self> {
+        serde_json::from_str(raw.0.filter(|r| r.starts_with('{'))?).ok()
+    }
+
+    fn observe(&self) -> Option<Observation> {
+        let mut call_id = self.call_id.text();
+        let mut inference = false;
+        let kind = match self.kind.str()?.as_ref() {
+            "item_completed" => {
+                #[derive(Deserialize)]
+                struct Completed<'a> {
+                    #[serde(borrow, default, rename = "type")]
+                    kind: Raw<'a>,
+                    #[serde(borrow, default)]
+                    call_id: Raw<'a>,
+                    #[serde(borrow, default)]
+                    id: Raw<'a>,
+                }
+                let item = self.item.0.and_then(|raw| serde_json::from_str::<Completed>(raw).ok());
+                let kind = item.as_ref().and_then(|i| i.kind.str()).unwrap_or_default();
+                call_id = call_id.or_else(|| item.as_ref()?.call_id.text().or_else(|| item.as_ref()?.id.text()));
+                inference = matches!(&*kind, "Reasoning" | "AgentMessage");
+                let active = inference
+                    || matches!(
+                        &*kind,
+                        "CommandExecution"
+                            | "McpToolCall"
+                            | "FileChange"
+                            | "ImageView"
+                            | "ContextCompaction"
+                            | "WebSearch"
+                            | "CollabAgentToolCall"
+                    );
+                match self.started_at_ms.num().zip(self.completed_at_ms.num()) {
+                    Some((from, to)) if active => Observed::Work(from as i64, to as i64),
+                    _ => Observed::Nothing,
+                }
+            }
+            "exec_approval_request" | "apply_patch_approval_request" | "request_permissions" | "request_user_input" => {
+                Observed::Pause
+            }
+            "exec_command_begin" | "patch_apply_begin" | "mcp_tool_call_begin" => Observed::Begin,
+            "exec_command_end" | "patch_apply_end" | "mcp_tool_call_end" => Observed::End,
+            _ => return None,
+        };
+        Some(Observation { kind, call_id, inference })
+    }
+}
+
+impl Observation {
+    fn apply(&self, activity: &mut Activity, at: Option<i64>) {
+        let id = self.call_id.as_deref();
+        match (&self.kind, id) {
+            (Observed::Work(from, to), _) => activity.work(Some(*from), Some(*to), id.unwrap_or_default()),
+            (Observed::Pause, _) => activity.pause(at, id),
+            (Observed::Begin, Some(id)) => {
+                activity.resume_if_paused(at, id);
+                activity.start_tool(id, at, false);
+            }
+            (Observed::End, Some(id)) => activity.end_tool(id, at, None, false),
+            _ => {}
+        }
+    }
 }
 
 struct Line {
@@ -136,51 +245,68 @@ struct Line {
 struct Parsed {
     lines: Vec<Line>,
     meta: Option<Value>,
-    last_ts: Option<i64>,
     any: bool,
 }
 
 fn parse(path: &Path) -> io::Result<Parsed> {
-    #[derive(Deserialize)]
-    struct Tag<'a> {
-        #[serde(borrow, default, rename = "type")]
-        kind: Raw<'a>,
-    }
-    let mut p = Parsed { lines: Vec::new(), meta: None, last_ts: None, any: false };
+    let mut p = Parsed { lines: Vec::new(), meta: None, any: false };
     for_each_line(open(path)?, |index, _, line| {
         let mut _owned;
         let Some(e) = parse_line!(Entry, line, _owned) else { return };
         p.any = true;
         let ts = e.timestamp.str().and_then(|t| parse_iso(&t));
-        p.last_ts = ts.or(p.last_ts);
         let payload = || object(e.payload);
         let event = match e.kind.str().as_deref() {
             Some("session_meta") => {
                 if p.meta.is_none() {
                     p.meta = payload();
                 }
-                Some(Event::Other)
+                None
             }
             Some("turn_context") => payload().map(Event::TurnContext),
             Some("token_usage_record") => payload().map(Event::Usage),
+            Some("response_item") if e.payload.0.is_some_and(|raw| raw.contains("\"call_id\"")) => {
+                Payload::parse(e.payload).and_then(|item| {
+                    let kind = match item.kind.str().as_deref() {
+                        Some("function_call" | "custom_tool_call") => {
+                            let name = item.name.str();
+                            Item::Call {
+                                human: matches!(name.as_deref(), Some("request_user_input" | "request_permissions")),
+                            }
+                        }
+                        Some("function_call_output" | "custom_tool_call_output") => Item::Output,
+                        _ => Item::Other,
+                    };
+                    Some(Event::Item(item.call_id.str()?.into_owned(), kind))
+                })
+            }
             Some("event_msg") => {
-                let tag = e.payload.0.and_then(|r| serde_json::from_str::<Tag>(r).ok()).and_then(|t| t.kind.str());
-                match tag.as_deref().map(str::trim) {
+                Payload::parse(e.payload).and_then(|msg| match msg.kind.str().as_deref().map(str::trim) {
                     Some("task_started") => payload().map(Event::Started),
                     Some("task_complete") => payload().map(Event::Completed),
                     Some("turn_aborted") => payload().map(Event::Aborted),
                     Some("token_count") => payload().map(Event::TokenCount),
-                    Some("item_completed") => Some(Event::ItemCompleted),
-                    _ => None,
-                }
+                    _ => {
+                        let turn_id = msg.turn_id.str().filter(|id| !id.is_empty()).map(|id| id.into_owned());
+                        Some(Event::Message(turn_id, msg.observe()))
+                    }
+                })
             }
             _ => None,
         }
         .unwrap_or(Event::Other);
         let index = index as i64;
-        if let (Event::Other, Some(Line { index: last, event: Event::Other, .. })) = (&event, p.lines.last_mut()) {
-            *last = index;
-            return;
+        // Lines that only extend a turn come in long runs, of which the last one is enough.
+        if let Some(last) = p.lines.last_mut() {
+            let same = match (&last.event, &event) {
+                (Event::Other, Event::Other) => true,
+                (Event::Message(a, None), Event::Message(b, None)) => a == b,
+                _ => false,
+            };
+            if same {
+                last.index = index;
+                return;
+            }
         }
         p.lines.push(Line { index, ts, event });
     })?;
@@ -293,6 +419,7 @@ fn is_app(source: Option<&str>, originator: Option<&str>) -> bool {
 struct Draft {
     line: i64,
     response_id: Option<String>,
+    /// When the model finished: at its first tool call, or else when usage was recorded.
     ts: Option<i64>,
     /// End of the previous request or tool call in this turn.
     boundary: Option<i64>,
@@ -307,7 +434,8 @@ struct Segment {
     last_line: i64,
     started_at: Option<i64>,
     ended_at: Option<i64>,
-    duration_ms: Option<i64>,
+    activity: Activity,
+    last_activity: Option<i64>,
     ttft_ms: Option<i64>,
     settled: bool,
     status: &'static str,
@@ -315,6 +443,8 @@ struct Segment {
     roots: Vec<String>,
     model: Option<String>,
     effort: Option<String>,
+    /// First tool call since the last request was recorded.
+    dispatched: Option<i64>,
     boundary: Option<i64>,
     requests: Vec<Draft>,
     responses: HashSet<String>,
@@ -370,7 +500,8 @@ impl Segmenter {
             last_line: line,
             started_at: ts,
             ended_at: None,
-            duration_ms: None,
+            activity: Activity::default(),
+            last_activity: None,
             ttft_ms: None,
             settled: false,
             status: "completed",
@@ -378,6 +509,7 @@ impl Segmenter {
             roots: self.roots.clone(),
             model: self.model.clone(),
             effort: self.effort.clone(),
+            dispatched: None,
             boundary: ts,
             requests: Vec::new(),
             responses: HashSet::new(),
@@ -396,12 +528,37 @@ impl Segmenter {
         let Line { index, ts, event } = l;
         match event {
             Event::Other => self.touch(index),
-            Event::ItemCompleted => {
+            Event::Item(id, item) => {
                 self.touch(index);
-                // The next model call starts when the tool finished, not when it was requested.
-                if let Some(i) = self.active {
-                    let s = &mut self.segments[i];
-                    s.boundary = ts.or(s.boundary);
+                let Some(s) = self.active.map(|i| &mut self.segments[i]).filter(|s| !s.settled) else { return };
+                match item {
+                    Item::Call { human } => {
+                        // A call is often recorded before the usage of the response containing it.
+                        // The response ends here, before any approval or tool runs.
+                        if !s.activity.pending() {
+                            s.dispatched = ts;
+                        }
+                        s.activity.start_tool(&id, ts, human);
+                    }
+                    Item::Output => {
+                        s.activity.end_tool(&id, ts, None, false);
+                        s.dispatched = None;
+                        s.boundary = ts;
+                    }
+                    Item::Other => {}
+                }
+                s.last_activity = ts;
+            }
+            Event::Message(turn_id, observed) => {
+                let i = turn_id.map_or(self.active, |id| self.by_id.get(&id).copied());
+                let Some(s) = i.map(|i| &mut self.segments[i]).filter(|s| !s.settled) else { return };
+                s.last_line = s.last_line.max(index);
+                if let Some(o) = observed {
+                    o.apply(&mut s.activity, ts);
+                    if s.dispatched.is_none() && !o.inference {
+                        s.boundary = ts;
+                    }
+                    s.last_activity = ts;
                 }
             }
             Event::TurnContext(p) => {
@@ -433,7 +590,7 @@ impl Segmenter {
             }
             Event::Started(p) => {
                 let id = text(p.get("turn_id")).unwrap_or_else(|| format!("line:{index}"));
-                let started = epoch(p.get("started_at")).or(ts);
+                let started = ts.or_else(|| epoch(p.get("started_at")));
                 let i = self.turn(id, index, started, text(p.get("root_turn_id")));
                 let s = &mut self.segments[i];
                 s.started_at = s.started_at.or(started);
@@ -446,7 +603,10 @@ impl Segmenter {
                 let by_user = matches!(reason.as_deref(), Some("interrupted" | "user" | "cancelled"));
                 self.finish(&p, index, ts, if by_user { "cancelled" } else { "error" });
             }
-            Event::TokenCount(_) if explicit => self.touch(index),
+            Event::TokenCount(p) if explicit => {
+                let turn_id = p["turn_id"].as_str().filter(|id| !id.is_empty()).map(str::to_owned);
+                self.feed(Line { index, ts, event: Event::Message(turn_id, None) }, explicit);
+            }
             Event::TokenCount(p) => {
                 let last = &p["info"]["last_token_usage"];
                 if !has_tokens(last) {
@@ -495,11 +655,12 @@ impl Segmenter {
         usage: Value,
     ) {
         let s = &mut self.segments[i];
+        let dispatched = s.dispatched.take();
         s.requests.push(Draft {
             line,
             response_id,
-            ts,
-            boundary: s.boundary,
+            ts: dispatched.or(ts),
+            boundary: if dispatched.is_some() || !s.activity.pending() { s.boundary } else { None },
             model: model.or_else(|| s.model.clone()).or_else(|| self.model.clone()),
             effort: effort.or_else(|| s.effort.clone()).or_else(|| self.effort.clone()),
             usage,
@@ -516,8 +677,7 @@ impl Segmenter {
         s.settled = true;
         s.status = status;
         s.started_at = s.started_at.or_else(|| epoch(p.get("started_at")));
-        s.ended_at = epoch(p.get("completed_at")).or(ts).or(s.ended_at);
-        s.duration_ms = millis(p.get("duration_ms")).or(s.duration_ms);
+        s.ended_at = ts.or_else(|| epoch(p.get("completed_at"))).or(s.ended_at);
         if status == "completed" {
             s.ttft_ms = millis(p.get("time_to_first_token_ms")).or(s.ttft_ms);
         }
@@ -555,22 +715,25 @@ pub fn scan(r: &Rollout, ctx: &Ctx) -> Output {
         seg.feed(line, explicit);
     }
 
-    let last_activity = state.mtime_ms().max(parsed.last_ts.unwrap_or(0));
-    let finalize = is_compressed(&r.path) || ctx.is_idle(last_activity);
     let after = ctx.after(HARNESS, &r.session_id);
     let version = meta.cli_version.clone().or_else(|| VERSION.get());
+    // Compressed rollouts are archives and will not grow any more.
+    let running = |s: &Segment| !s.settled && (!is_compressed(&r.path) || s.activity.pending());
+    let mut finished = &seg.segments[..];
+    let mut limit = i64::MAX;
+    if let Some((last, before)) = finished.split_last().filter(|(last, _)| running(last)) {
+        // Turns can overlap. The cursor must not pass requests that are still to be reported.
+        limit = last.requests.iter().map(|d| d.line).find(|line| *line > after).map_or(limit, |line| line - 1);
+        finished = before;
+    }
     let mut highest = None;
-    for (i, s) in seg.segments.iter().enumerate() {
-        if i + 1 == seg.segments.len() && !finalize && !s.settled {
-            state.pending = true;
-            break;
-        }
-        let fresh: Vec<&Draft> = s.requests.iter().filter(|d| d.line > after).collect();
-        if (!fresh.is_empty() || s.settled) && s.last_line > after {
-            highest = highest.max(Some(s.last_line));
+    for s in finished {
+        let fresh: Vec<&Draft> = s.requests.iter().filter(|d| d.line > after && d.line <= limit).collect();
+        if (!fresh.is_empty() || s.settled) && s.last_line.min(limit) > after {
+            highest = highest.max(Some(s.last_line.min(limit)));
         }
         if !fresh.is_empty() {
-            let continuation = fresh.len() < s.requests.len();
+            let continuation = s.requests.iter().any(|d| d.line <= after);
             out.turns.push(build_turn(s, &fresh, continuation, &session_id, &meta, version.clone()));
         }
     }
@@ -592,9 +755,8 @@ fn build_turn(
     let (first, last) = (fresh[0], fresh[fresh.len() - 1]);
     let base_id = format!("{session_id}:{}", s.id);
     let started_at = if continuation { first.boundary } else { s.started_at }.or(first.ts);
-    let ended_at = s.ended_at.or(last.ts).or(started_at);
-    let bounded = |d: Option<i64>| d.filter(|d| *d <= MAX_FALLBACK_DURATION_MS).unwrap_or(0);
-    let exact = s.duration_ms.filter(|_| !continuation);
+    let ended_at = s.ended_at.or(s.last_activity.max(last.ts)).or(started_at);
+    let mut activity = s.activity.clone();
     let subagent = meta.subagent;
 
     let requests = fresh
@@ -603,11 +765,15 @@ fn build_turn(
         .map(|(i, d)| {
             let model =
                 normalize_model(d.model.as_deref().unwrap_or("unknown"), meta.provider.as_deref(), d.effort.as_deref());
-            let duration = match exact {
-                Some(ms) if fresh.len() == 1 => ms.min(MAX_REQUEST_DURATION_MS),
-                _ => bounded(span(d.boundary, d.ts)),
-            };
-            let ttft = s.ttft_ms.filter(|t| !continuation && i == 0 && (duration == 0 || *t <= duration));
+            let ttft = s.ttft_ms.filter(|t| !continuation && i == 0 && *t <= elapsed(d.boundary, d.ts));
+            if let Some((from, ttft)) = d.boundary.zip(ttft) {
+                activity.work(Some(from), Some(from + ttft), "inference");
+            }
+            // Usage is recorded some time after the response, and not when the request was sent.
+            let duration = estimate_gap(d.boundary, d.ts);
+            if duration > 0 {
+                activity.estimate(d.boundary, d.ts, "inference");
+            }
             Request {
                 request_id: Some(match &d.response_id {
                     Some(id) => format!("{session_id}:{id}"),
@@ -621,7 +787,7 @@ fn build_turn(
                 reasoning_effort: model.effort,
                 status: Some("ok".into()),
                 streaming: Some(true),
-                started_at: d.boundary.or(d.ts).map(to_iso),
+                started_at: if duration > 0 { d.boundary } else { d.ts }.map(to_iso),
                 ttft_ms: ttft.map(|t| t as u64),
                 duration_ms: duration as u64,
                 usage: map_usage(&d.usage),
@@ -630,6 +796,7 @@ fn build_turn(
         })
         .collect();
 
+    let (duration_ms, duration_source) = activity.duration(started_at, ended_at);
     let mut tags = Map::new();
     tag(&mut tags, "originator", meta.originator.as_deref());
     tag(&mut tags, "source", meta.source.as_deref());
@@ -647,9 +814,11 @@ fn build_turn(
         status: Some(s.status.into()),
         started_at: started_at.map(to_iso),
         ended_at: ended_at.map(to_iso).unwrap_or_default(),
-        duration_ms: exact.unwrap_or_else(|| bounded(span(started_at, ended_at))) as u64,
+        duration_ms,
+        duration_source,
         requests,
         tags,
+        ..Default::default()
     }
 }
 
@@ -744,7 +913,7 @@ mod tests {
         let outs = run(dir.path(), &mut ctx);
         assert_eq!(outs.len(), 1);
         let t = &outs[0].turns[0];
-        assert_eq!((t.turn_id.clone(), t.duration_ms, t.requests.len()), (format!("{ID}:t1"), 5000, 2));
+        assert_eq!((t.turn_id.clone(), t.duration_ms, t.requests.len()), (format!("{ID}:t1"), 4000, 2));
         assert_eq!((t.requests[0].model.as_str(), t.requests[0].reasoning_effort.as_deref()), ("gpt-9", Some("high")));
         assert_eq!(
             (t.requests[0].usage.input_tokens, t.requests[0].ttft_ms, t.requests[0].duration_ms),
@@ -764,13 +933,59 @@ mod tests {
         let rec = json!({"turn_id": "t", "response_id": "r", "usage": usage});
         let body = [count_event(1, 9), line(2, "token_usage_record", rec.clone()), line(3, "token_usage_record", rec)]
             .concat();
-        std::fs::write(dir.path().join(format!("{ID}.jsonl")), body).unwrap();
+        let path = dir.path().join(format!("{ID}.jsonl"));
+        std::fs::write(&path, &body).unwrap();
         let mut ctx = ctx();
-        ctx.now_ms = i64::MAX / 2;
+        assert!(run(dir.path(), &mut ctx)[0].turns.is_empty(), "still running");
+        let done = line(4, "event_msg", json!({"type": "task_complete", "turn_id": "t"}));
+        std::fs::write(&path, body + &done).unwrap();
         let outs = run(dir.path(), &mut ctx);
         assert_eq!(outs[0].turns.len(), 1);
         assert_eq!(outs[0].turns[0].requests.len(), 1);
         assert_eq!(outs[0].turns[0].requests[0].request_id.as_deref(), Some(format!("{ID}:r").as_str()));
+    }
+
+    #[test]
+    fn overlapping_turns_are_reported_completely() {
+        let dir = tempfile::tempdir().unwrap();
+        let start = |sec, id: &str| line(sec, "event_msg", json!({"type": "task_started", "turn_id": id}));
+        let done = |sec, id: &str| line(sec, "event_msg", json!({"type": "task_complete", "turn_id": id}));
+        let mut body =
+            [start(0, "a"), count_event(1, 15), start(2, "b"), count_event(3, 30), done(4, "a"), count_event(5, 45)]
+                .concat();
+        let path = dir.path().join(format!("{ID}.jsonl"));
+        std::fs::write(&path, &body).unwrap();
+        let mut ctx = ctx();
+        let outs = run(dir.path(), &mut ctx);
+        assert_eq!(outs[0].turns.iter().map(|t| t.requests.len()).collect::<Vec<_>>(), [1]);
+        commit(&mut ctx, HARNESS, &outs[0]);
+        body += &done(6, "b");
+        std::fs::write(&path, &body).unwrap();
+        let outs = run(dir.path(), &mut ctx);
+        assert_eq!(outs[0].turns.len(), 1);
+        assert_eq!((outs[0].turns[0].turn_id.as_str(), outs[0].turns[0].requests.len()), (&*format!("{ID}:b"), 2));
+    }
+
+    #[test]
+    fn requests_end_at_their_tool_calls_and_approvals_do_not_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let call = |sec, kind: &str| line(sec, "response_item", json!({"type": kind, "call_id": "c", "name": "exec"}));
+        let body = [
+            line(0, "event_msg", json!({"type": "task_started", "turn_id": "t"})),
+            call(4, "function_call"),
+            line(4, "event_msg", json!({"type": "exec_approval_request", "call_id": "c"})),
+            count_event(5, 15),
+            line(50, "event_msg", json!({"type": "exec_command_begin", "call_id": "c"})),
+            call(53, "function_call_output"),
+            count_event(55, 30),
+            line(55, "event_msg", json!({"type": "task_complete", "turn_id": "t"})),
+        ]
+        .concat();
+        std::fs::write(dir.path().join(format!("{ID}.jsonl")), body).unwrap();
+        let outs = run(dir.path(), &mut ctx());
+        let t = &outs[0].turns[0];
+        assert_eq!(t.requests.iter().map(|r| r.duration_ms).collect::<Vec<_>>(), [4000, 2000]);
+        assert_eq!((t.duration_ms, t.duration_source), (9000, "estimated"));
     }
 
     #[test]

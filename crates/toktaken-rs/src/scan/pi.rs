@@ -6,10 +6,8 @@ use std::path::PathBuf;
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
-use super::{
-    BinaryVersion, Ctx, Job, MAX_FALLBACK_DURATION_MS, MAX_REQUEST_DURATION_MS, Output, Unit, round, span, stat, stem,
-    walk,
-};
+use super::{BinaryVersion, Ctx, Job, Output, Unit, stat, stem, walk};
+use crate::activity::{Activity, elapsed, timing};
 use crate::jsonl::{Raw, count, for_each_line, number, parse_line};
 use crate::model::{CacheWriteTier, Request, Turn, Usage, tag};
 use crate::normalize::{normalize_model, project_key};
@@ -97,6 +95,27 @@ struct Message<'a> {
     duration_ms: Raw<'a>,
     #[serde(borrow, default)]
     thinking_level: Raw<'a>,
+    #[serde(borrow, default)]
+    content: Raw<'a>,
+    #[serde(borrow, default)]
+    tool_call_id: Raw<'a>,
+    #[serde(borrow, default)]
+    tool_name: Raw<'a>,
+}
+
+#[derive(Deserialize)]
+struct Block<'a> {
+    #[serde(borrow, default, rename = "type")]
+    kind: Raw<'a>,
+    #[serde(borrow, default)]
+    id: Raw<'a>,
+    #[serde(borrow, default)]
+    name: Raw<'a>,
+}
+
+/// Tools that wait for an answer from the user.
+fn is_human_tool(name: Raw) -> bool {
+    matches!(name.str().as_deref(), Some("ask_user" | "ask_question" | "request_user_input" | "request_permission"))
 }
 
 struct Draft {
@@ -118,6 +137,8 @@ struct Segment {
     anchor_line: i64,
     anchor_id: Option<String>,
     started_at: Option<i64>,
+    activity: Activity,
+    last_tool_at: Option<i64>,
     last_line: i64,
     requests: Vec<Draft>,
 }
@@ -158,6 +179,8 @@ impl Segmenter {
             anchor_line: line,
             anchor_id: id,
             started_at,
+            activity: Activity::default(),
+            last_tool_at: None,
             last_line: line,
             requests: Vec::new(),
         });
@@ -225,20 +248,27 @@ impl Segmenter {
     }
 
     fn message(&mut self, line: i64, e: &Entry, m: &Message, ts: Option<i64>) {
-        let sent = m.timestamp.num().filter(|n| *n > 0.0).map(|n| n as i64).or(ts);
+        let sent = m.timestamp.num().filter(|n| *n > 0.0).map(|n| n as i64);
+        let measured = timing(m.duration_ms.num());
         match m.role.text().as_deref() {
-            Some("user") => self.open(line, e.id.text(), sent),
+            Some("user") => self.open(line, e.id.text(), sent.or(ts)),
+            Some("toolResult") => {
+                let id = m.tool_call_id.str().filter(|id| !id.is_empty());
+                if let Some((s, id)) = self.segments.last_mut().zip(id) {
+                    let at = sent.or(ts);
+                    s.activity.end_tool(&id, at, measured, is_human_tool(m.tool_name));
+                    s.last_tool_at = at.or(s.last_tool_at);
+                }
+            }
             Some("assistant") => {
                 let usage = object(m.usage);
                 let stop_reason = m.stop_reason.text();
                 if !has_tokens(&usage) && stop_reason.as_deref() != Some("error") {
                     return;
                 }
+                let sent = sent.or(ts.zip(measured).map(|(ts, d)| ts - d)).or(ts);
                 let ended_at = ts.or(sent);
-                let duration_ms = match m.duration_ms.num().filter(|n| *n >= 0.0) {
-                    Some(exact) => round(exact).min(MAX_REQUEST_DURATION_MS),
-                    None => span(sent, ended_at).filter(|d| *d <= MAX_FALLBACK_DURATION_MS).unwrap_or(0),
-                };
+                let duration_ms = measured.unwrap_or_else(|| elapsed(sent, ended_at));
                 let id = m.response_id.text().or_else(|| e.id.text()).unwrap_or_else(|| format!("line:{line}"));
                 self.request(
                     line,
@@ -259,6 +289,19 @@ impl Segmenter {
                         usage,
                     },
                 );
+                let activity = &mut self.segments.last_mut().expect("holds the request").activity;
+                match sent.filter(|_| duration_ms > 0) {
+                    Some(start) => activity.work(sent, ts.map(|ts| ts.min(start + duration_ms)), ""),
+                    None => activity.mark_incomplete(),
+                }
+                let blocks = m.content.0.and_then(|raw| serde_json::from_str::<Vec<Raw>>(raw).ok()).unwrap_or_default();
+                for block in blocks.iter().filter_map(|b| serde_json::from_str::<Block>(b.0?).ok()) {
+                    if let Some(id) = block.id.str().filter(|id| !id.is_empty())
+                        && block.kind.str().as_deref() == Some("toolCall")
+                    {
+                        activity.start_tool(&id, ended_at, is_human_tool(block.name));
+                    }
+                }
             }
             _ => {}
         }
@@ -288,13 +331,11 @@ pub fn scan(f: &SessionFile, ctx: &Ctx) -> Output {
 
     let session_id = seg.session_id.clone().unwrap_or_else(|| f.session_id.clone());
     let after = ctx.after(HARNESS, &session_id);
-    let finalize = ctx.is_idle(state.mtime_ms());
     let project = project_key(&[], seg.cwd.as_deref());
     let mut highest = None;
     for (i, s) in seg.segments.iter().enumerate() {
         let settled = s.settled();
-        if i + 1 == seg.segments.len() && !finalize && !settled {
-            state.pending = true;
+        if i + 1 == seg.segments.len() && !settled {
             break;
         }
         let fresh: Vec<&Draft> = s.requests.iter().filter(|r| r.line > after).collect();
@@ -320,15 +361,9 @@ fn build_turn(s: &Segment, fresh: &[&Draft], session_id: &str) -> Turn {
     let continuation = fresh.len() < s.requests.len();
     let anchor = s.anchor_id.clone().unwrap_or_else(|| format!("line:{}", s.anchor_line));
     let base_id = format!("{session_id}:{anchor}");
-    // A prompt left waiting for more than 30 minutes is not part of the run time.
-    let started_at = s
-        .started_at
-        .filter(|u| !continuation && span(Some(*u), first.started_at).is_none_or(|d| d <= MAX_FALLBACK_DURATION_MS))
-        .or(first.started_at);
-    let ended_at = last.ended_at.or(started_at);
-    let duration = span(started_at, ended_at)
-        .filter(|d| *d > 0 && *d <= MAX_FALLBACK_DURATION_MS)
-        .unwrap_or_else(|| fresh.iter().map(|r| r.duration_ms).sum());
+    let started_at = s.started_at.filter(|_| !continuation).or(first.started_at);
+    let ended_at = last.ended_at.max(s.last_tool_at).or(started_at);
+    let (duration_ms, duration_source) = s.activity.duration(started_at, ended_at);
     Turn {
         session_id: session_id.to_owned(),
         turn_id: if continuation { format!("{base_id}:cont:{}", first.line) } else { base_id },
@@ -343,7 +378,8 @@ fn build_turn(s: &Segment, fresh: &[&Draft], session_id: &str) -> Turn {
         ),
         started_at: started_at.map(to_iso),
         ended_at: ended_at.map(to_iso).unwrap_or_default(),
-        duration_ms: duration as u64,
+        duration_ms,
+        duration_source,
         requests: fresh.iter().enumerate().map(|(i, d)| build_request(d, i as u64, session_id)).collect(),
         ..Default::default()
     }
@@ -460,7 +496,7 @@ mod tests {
             msg("u0", 1, "user", ""),
             msg("a0", 1, "assistant", usage),
             msg("u1", 6, "user", ""),
-            msg("a1", 6, "assistant", usage),
+            msg("a1", 7, "assistant", usage),
         ]
         .join("\n");
         let path = dir.path().join("2026_child.jsonl");

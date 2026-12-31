@@ -1,5 +1,5 @@
-//! On-disk state: the session cursors and spool shared with the official CLI, plus this tool's
-//! own scan state.
+//! On-disk state: how far each session was reported, what the files looked like then, and turns
+//! waiting for another attempt.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
@@ -9,9 +9,9 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 use serde_json::{Map, Value, json};
 
-use crate::model::Turn;
 use crate::normalize::sha256_hex;
 use crate::time::{now_ms, parse_iso, to_iso};
 
@@ -59,7 +59,7 @@ pub fn lock(state_dir: &Path) -> io::Result<Option<Lock>> {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Cursors (`cursors/<harness>.json`, format owned by the official CLI)
+// Cursors (`cursors/<harness>.json`)
 // ---------------------------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq)]
@@ -153,9 +153,6 @@ pub struct FileState {
     /// Session cursor this state was derived with. If the cursor file is reset below this value
     /// the state no longer proves anything was reported and must be ignored.
     pub cursor: i64,
-    /// The trailing turn was still running, so the file needs another look even if unchanged.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub pending: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -209,16 +206,11 @@ pub fn save_scan_state(state_dir: &Path, files: &ScanState) -> io::Result<()> {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Spool (`spool/*.json`, `dead-letter/*.json`, format owned by the official CLI)
+// Spool (`spool/*.json`, `dead-letter/*.json`)
 // ---------------------------------------------------------------------------------------------
 
 /// After this many failed deliveries of one turn it moves to `dead-letter/`.
 const MAX_ATTEMPTS: u64 = 20;
-
-pub struct SpoolEntry {
-    path: PathBuf,
-    raw: Value,
-}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Delivery {
@@ -230,106 +222,74 @@ pub enum Delivery {
     Failed,
 }
 
-pub fn spool_files(state_dir: &Path) -> Vec<PathBuf> {
-    let mut files: Vec<PathBuf> = fs::read_dir(state_dir.join("spool"))
+/// A turn one upstream failed on, exactly as it was sent: identifiers are already digested.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpoolEntry {
+    #[serde(skip)]
+    path: PathBuf,
+    /// Local id of the upstream.
+    pub upstream: String,
+    created_at: String,
+    attempts: u64,
+    last_error: String,
+    payload: Box<RawValue>,
+}
+
+pub fn read_spool(state_dir: &Path) -> Vec<SpoolEntry> {
+    let mut entries: Vec<SpoolEntry> = fs::read_dir(state_dir.join("spool"))
         .into_iter()
         .flatten()
         .filter_map(|e| Some(e.ok()?.path()))
         .filter(|p| p.extension().is_some_and(|x| x == "json"))
+        .filter_map(|path| {
+            Some(SpoolEntry { path: path.clone(), ..serde_json::from_slice(&fs::read(path).ok()?).ok()? })
+        })
         .collect();
-    files.sort();
-    files
+    entries.sort_by(|a, b| a.path.cmp(&b.path));
+    entries
 }
 
 impl SpoolEntry {
-    pub fn read(path: PathBuf) -> Option<(Self, Turn)> {
-        let raw: Value = serde_json::from_slice(&fs::read(&path).ok()?).ok()?;
-        let turn: Turn = serde_json::from_value(raw.get("payload")?.clone()).ok()?;
-        (!turn.requests.is_empty()).then_some((SpoolEntry { path, raw }, turn))
+    pub fn new(state_dir: &Path, upstream: &str, payload: &[u8]) -> io::Result<Self> {
+        let digest = sha256_hex(&[upstream.as_bytes(), payload].concat());
+        Ok(SpoolEntry {
+            path: state_dir.join("spool").join(format!("{:014}-{}.json", now_ms(), &digest[..16])),
+            upstream: upstream.to_owned(),
+            created_at: to_iso(now_ms()),
+            attempts: 0,
+            last_error: String::new(),
+            payload: serde_json::from_slice(payload)?,
+        })
     }
 
-    /// Queues a turn the server failed on, in the shape the official CLI would have written.
-    pub fn create(state_dir: &Path, turn: &Turn) -> Self {
-        let key = format!("{}:{}:{}", turn.harness, turn.session_id, turn.turn_id);
-        let id = format!("{:014}-{}", now_ms(), &sha256_hex(key.as_bytes())[..16]);
-        SpoolEntry {
-            path: state_dir.join("spool").join(format!("{id}.json")),
-            raw: json!({
-                "id": id, "harness": turn.harness, "createdAt": to_iso(now_ms()), "attempts": 0,
-                "deliveries": {}, "payload": turn,
-            }),
-        }
+    pub fn payload(&self) -> &[u8] {
+        self.payload.get().as_bytes()
     }
 
-    /// Entries without a delivery map are pending everywhere.
-    pub fn is_pending(&self, upstream: &str) -> bool {
-        match self.raw.get("deliveries").and_then(Value::as_object) {
-            Some(d) => d.get(upstream).is_some_and(|s| s["status"] == "pending"),
-            None => true,
-        }
-    }
-
-    /// Records delivery results and deletes, updates or dead-letters the entry accordingly.
-    /// `enabled` materializes the delivery map for entries that never had one.
-    pub fn settle(
-        mut self,
-        state_dir: &Path,
-        enabled: &[String],
-        results: &[(String, Delivery, String)],
-    ) -> io::Result<()> {
-        if !self.raw["deliveries"].is_object() {
-            let pending: Map<String, Value> =
-                enabled.iter().map(|n| (n.clone(), json!({"status": "pending", "attempts": 0}))).collect();
-            self.raw["deliveries"] = Value::Object(pending);
-        }
-        let now = to_iso(now_ms());
-        for (upstream, delivery, error) in results {
-            let attempts = self.raw["deliveries"][upstream]["attempts"].as_u64().unwrap_or(0) + 1;
-            let dead = *delivery == Delivery::Rejected || (*delivery == Delivery::Failed && attempts >= MAX_ATTEMPTS);
-            let status = match delivery {
-                Delivery::Sent => "sent",
-                Delivery::Duplicate => "duplicate",
-                _ if dead => "dropped",
-                _ => "pending",
-            };
-            let mut record = json!({"status": status, "attempts": attempts, "lastAttemptAt": now});
-            if matches!(delivery, Delivery::Rejected | Delivery::Failed) {
-                record["lastError"] = json!(error);
-                self.raw["attempts"] = json!(self.raw["attempts"].as_u64().unwrap_or(0) + 1);
-                self.raw["lastAttemptAt"] = json!(now);
-                self.raw["lastError"] = json!(error);
+    /// Records the outcome of an attempt: the entry is deleted, kept or moved to `dead-letter/`.
+    pub fn settle(mut self, state_dir: &Path, delivery: Delivery, error: &str) -> io::Result<()> {
+        if matches!(delivery, Delivery::Rejected | Delivery::Failed) {
+            self.attempts += 1;
+            self.last_error = error.to_owned();
+            let mut out = serde_json::to_vec(&self)?;
+            out.push(b'\n');
+            if delivery == Delivery::Failed && self.attempts < MAX_ATTEMPTS {
+                return write_atomic(&self.path, &out);
             }
-            self.raw["deliveries"][upstream] = record;
-            if dead {
-                let mut letter = self.raw.clone();
-                letter["failedUpstream"] = json!(upstream);
-                let id = self.raw["id"].as_str().unwrap_or("turn");
-                let path = state_dir.join("dead-letter").join(format!("{id}.{upstream}.json"));
-                write_atomic(&path, &line(&letter)?)?;
-            }
+            let name = self.path.file_name().expect("entries are files");
+            write_atomic(&state_dir.join("dead-letter").join(name), &out)?;
         }
-        let pending = self.raw["deliveries"].as_object().is_some_and(|d| d.values().any(|s| s["status"] == "pending"));
-        if pending {
-            write_atomic(&self.path, &line(&self.raw)?)
-        } else {
-            match fs::remove_file(&self.path) {
-                Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
-                _ => Ok(()),
-            }
+        match fs::remove_file(&self.path) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
         }
     }
-}
-
-fn line(v: &Value) -> io::Result<Vec<u8>> {
-    let mut out = serde_json::to_vec(v)?;
-    out.push(b'\n');
-    Ok(out)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::Request;
 
     fn cursor(key: &str, step: i64) -> Cursor {
         Cursor { key: key.into(), step, last_turn_id: Some("t".into()) }
@@ -357,30 +317,18 @@ mod tests {
     #[test]
     fn spool_entry_lifecycle() {
         let dir = tempfile::tempdir().unwrap();
-        let turn = Turn { harness: "codex".into(), requests: vec![Request::default()], ..Default::default() };
-        let up = |d| [("u".to_owned(), d, "boom".to_owned())];
-        SpoolEntry::create(dir.path(), &turn).settle(dir.path(), &[], &up(Delivery::Failed)).unwrap();
+        let payload = br#"{"turnId":"a","n":1.50}"#;
+        SpoolEntry::new(dir.path(), "u", payload).unwrap().settle(dir.path(), Delivery::Failed, "boom").unwrap();
         for _ in 1..MAX_ATTEMPTS {
-            let (entry, _) = SpoolEntry::read(spool_files(dir.path()).pop().unwrap()).unwrap();
-            assert!(entry.is_pending("u") && !entry.is_pending("other"));
-            entry.settle(dir.path(), &[], &up(Delivery::Failed)).unwrap();
+            let entry = read_spool(dir.path()).pop().unwrap();
+            assert_eq!((entry.upstream.as_str(), entry.payload()), ("u", &payload[..]));
+            entry.settle(dir.path(), Delivery::Failed, "boom").unwrap();
         }
-        assert!(spool_files(dir.path()).is_empty());
+        assert!(read_spool(dir.path()).is_empty());
         assert_eq!(fs::read_dir(dir.path().join("dead-letter")).unwrap().count(), 1);
-    }
 
-    #[test]
-    fn legacy_entry_waits_for_every_upstream() {
-        let dir = tempfile::tempdir().unwrap();
-        let turn = Turn { harness: "codex".into(), requests: vec![Request::default()], ..Default::default() };
-        let mut entry = SpoolEntry::create(dir.path(), &turn);
-        entry.raw.as_object_mut().unwrap().remove("deliveries");
-        assert!(entry.is_pending("a"));
-        let enabled = ["a".to_owned(), "b".to_owned()];
-        entry.settle(dir.path(), &enabled, &[("a".into(), Delivery::Sent, String::new())]).unwrap();
-        let (entry, _) = SpoolEntry::read(spool_files(dir.path()).pop().unwrap()).unwrap();
-        assert!(!entry.is_pending("a") && entry.is_pending("b"));
-        entry.settle(dir.path(), &enabled, &[("b".into(), Delivery::Duplicate, String::new())]).unwrap();
-        assert!(spool_files(dir.path()).is_empty());
+        SpoolEntry::new(dir.path(), "u", payload).unwrap().settle(dir.path(), Delivery::Failed, "boom").unwrap();
+        read_spool(dir.path()).pop().unwrap().settle(dir.path(), Delivery::Sent, "").unwrap();
+        assert!(read_spool(dir.path()).is_empty());
     }
 }

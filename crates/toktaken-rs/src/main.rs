@@ -1,3 +1,4 @@
+mod activity;
 mod config;
 mod jsonl;
 mod login;
@@ -152,7 +153,7 @@ fn main() -> ExitCode {
     let args = match parse_args(std::env::args().skip(1)) {
         Ok(Command::Sync(args)) => args,
         Ok(Command::Login(url)) => {
-            return match login::run(&config::load(), url, login::open_browser) {
+            return match config::load().and_then(|config| login::run(&config, url, login::open_browser)) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => {
                     eprintln!("toktaken-rs: {e}");
@@ -185,7 +186,7 @@ fn main() -> ExitCode {
 
 /// Returns whether everything found was delivered.
 fn execute(args: Args) -> Result<bool, String> {
-    let config = config::load();
+    let mut config = config::load()?;
     let mut clients = Vec::new();
     if !args.dry_run {
         if config.disabled {
@@ -195,12 +196,14 @@ fn execute(args: Args) -> Result<bool, String> {
         if let Some(name) = args.upstreams.iter().find(|n| !config.upstreams.iter().any(|u| u.name == **n)) {
             return Err(format!("unknown upstream: {name}"));
         }
+        config.bind()?;
         for u in &config.upstreams {
             if !(u.enabled && args.upstreams.is_empty() || args.upstreams.contains(&u.name)) {
                 continue;
             }
             let key = u.device_key.as_deref().ok_or(format!("upstream {} has no device key", u.name))?;
-            clients.push(Client::new(u, key));
+            let id = u.local_id.as_deref().expect("bound above");
+            clients.push(Client::new(u, id, key, Mask::load(&config.config_dir, id)?));
         }
         if clients.is_empty() {
             return Err("no enabled upstream".into());
@@ -212,7 +215,6 @@ fn execute(args: Args) -> Result<bool, String> {
     unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, 10) };
 
     let state_dir = &config.state_dir;
-    let mask = Mask::load(&config.config_dir, !args.dry_run)?;
     let _lock = if args.dry_run {
         None
     } else {
@@ -222,7 +224,6 @@ fn execute(args: Args) -> Result<bool, String> {
         }
     };
     let ctx = Ctx {
-        now_ms: now_ms(),
         since_ms: args.since_ms,
         session: args.session,
         data_dir: args.data_dir,
@@ -236,7 +237,7 @@ fn execute(args: Args) -> Result<bool, String> {
         dry_run: args.dry_run,
         commit: args.upstreams.is_empty(),
     };
-    let report = sync::run(ctx, &opts, &clients, state_dir, &mask).map_err(|e| e.to_string())?;
+    let report = sync::run(ctx, &opts, &clients, state_dir).map_err(|e| e.to_string())?;
     Ok(print_report(&report, &clients))
 }
 

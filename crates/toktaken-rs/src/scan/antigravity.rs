@@ -11,7 +11,8 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 
 use super::opencode::{column_text, open_readonly};
-use super::{BinaryVersion, Ctx, Job, MAX_FALLBACK_DURATION_MS, Output, Unit, list_dir, span, stat};
+use super::{BinaryVersion, Ctx, Job, Output, Unit, list_dir, stat};
+use crate::activity::{Activity, elapsed, estimate_gap, is_timing};
 use crate::config::home;
 use crate::jsonl::{Raw, for_each_line, parse_line};
 use crate::model::{Request, Turn, Usage, tag};
@@ -21,6 +22,8 @@ use crate::time::{parse_iso, to_iso};
 
 const HARNESS: &str = "antigravity-cli";
 static VERSION: BinaryVersion = BinaryVersion::new("agy", true);
+/// The tool that waits for an answer from the user.
+const ASK: &str = "ask_question";
 
 #[derive(Default, Clone)]
 struct Summary {
@@ -59,13 +62,24 @@ pub fn discover(ctx: &Ctx) -> Vec<Unit> {
             if !ctx.wants_session(&id) || !seen.insert(id.clone()) {
                 continue;
             }
-            let unchanged = ctx.unchanged(&transcript, &now, HARNESS, &id);
             let db = dir.join("conversations").join(format!("{id}.db"));
+            // Token counts may reach the database after the transcript.
+            let unchanged = ctx.unchanged(&transcript, &now, HARNESS, &id)
+                && db_files(&db).iter().all(|path| match stat(path) {
+                    Some(now) => ctx.unchanged(path, &now, HARNESS, &id),
+                    None => true,
+                });
             let conversation = Conversation { id, transcript, db, summaries: summaries.clone(), unchanged };
             units.push(Unit { harness: HARNESS, size: now.size, job: Job::Antigravity(conversation) });
         }
     }
     units
+}
+
+fn db_files(db: &Path) -> [PathBuf; 2] {
+    let mut wal = db.as_os_str().to_owned();
+    wal.push("-wal");
+    [db.to_owned(), wal.into()]
 }
 
 fn read_summaries(path: &Path) -> HashMap<String, Summary> {
@@ -136,7 +150,25 @@ struct Step {
     cache_read: Option<u64>,
     cache_write: Option<u64>,
     reasoning: Option<u64>,
-    tool_calls: usize,
+    /// Names of the called tools.
+    tool_calls: Vec<String>,
+}
+
+impl Step {
+    fn running(&self) -> bool {
+        self.status.as_deref() == Some("RUNNING")
+    }
+}
+
+fn tool_names(calls: Raw) -> Vec<String> {
+    #[derive(Deserialize)]
+    struct Call<'a> {
+        #[serde(borrow, default)]
+        name: Raw<'a>,
+    }
+    let calls = calls.0.and_then(|raw| serde_json::from_str::<Vec<Raw>>(raw).ok()).unwrap_or_default();
+    let name = |raw: &Raw| serde_json::from_str::<Call>(raw.0?).ok()?.name.str().map(|s| s.into_owned());
+    calls.iter().map(|raw| name(raw).unwrap_or_default()).collect()
 }
 
 fn read_steps(path: &Path) -> std::io::Result<Vec<Step>> {
@@ -157,7 +189,7 @@ fn read_steps(path: &Path) -> std::io::Result<Vec<Step>> {
             cache_read: tokens(e.cache_read_tokens),
             cache_write: tokens(e.cache_write_tokens),
             reasoning: tokens(e.reasoning_tokens),
-            tool_calls: e.tool_calls.0.and_then(|r| serde_json::from_str::<Vec<Raw>>(r).ok()).map_or(0, |v| v.len()),
+            tool_calls: tool_names(e.tool_calls),
         });
     })?;
     steps.sort_by_key(|s| s.index);
@@ -178,7 +210,6 @@ struct Enrichment {
     cache_read: Option<u64>,
     cache_write: Option<u64>,
     reasoning: Option<u64>,
-    upstream_id: Option<String>,
 }
 
 fn read_enrichments(path: &Path) -> HashMap<i64, Enrichment> {
@@ -273,9 +304,6 @@ fn decode_metadata(blob: &[u8]) -> Enrichment {
                         (5, Field::Varint(v)) => e.cache_read = Some(v),
                         (9, Field::Varint(v)) => e.reasoning = Some(v),
                         (10, Field::Varint(v)) => text_output = Some(v),
-                        (7, Field::Bytes(b)) if b.len() <= 128 && b.iter().all(|c| (0x20..0x7f).contains(c)) => {
-                            e.upstream_id = Some(String::from_utf8_lossy(b).into_owned()).filter(|s| !s.is_empty());
-                        }
                         _ => {}
                     }
                 }
@@ -287,7 +315,10 @@ fn decode_metadata(blob: &[u8]) -> Enrichment {
     e.reasoning = e
         .reasoning
         .filter(|r| e.output.is_some_and(|out| *r <= out && text_output.is_none_or(|t| r.checked_add(t) == Some(out))));
-    e.ttft_ms = span(e.started, first_token).filter(|_| e.completed.is_none_or(|c| first_token <= Some(c)));
+    e.ttft_ms = first_token
+        .filter(|first| e.completed.is_none_or(|end| *first <= end))
+        .and_then(|first| Some(first - e.started?))
+        .filter(|ttft| is_timing(*ttft));
     e
 }
 
@@ -323,7 +354,8 @@ pub fn scan(c: &Conversation, ctx: &Ctx) -> Output {
         return out;
     }
     let Ok(meta) = std::fs::metadata(&c.transcript) else { return out };
-    let mut state = FileState::stat(&meta);
+    let mut states = vec![(c.transcript.clone(), FileState::stat(&meta))];
+    states.extend(db_files(&c.db).into_iter().filter_map(|path| stat(&path).map(|state| (path, state))));
     let Ok(steps) = read_steps(&c.transcript) else { return out };
     out.scanned = 1;
 
@@ -340,85 +372,123 @@ pub fn scan(c: &Conversation, ctx: &Ctx) -> Output {
     starts.push(steps.len());
     let mut highest = None;
     for (i, w) in starts.windows(2).enumerate() {
-        // There is no end-of-turn marker, so wait until the transcript goes quiet.
-        if i + 2 == starts.len() && !ctx.is_idle(state.mtime_ms()) {
-            state.pending = true;
-            break;
-        }
         let segment = &steps[w[0]..w[1]];
         let billed: Vec<usize> = (0..segment.len()).filter(|i| session.is_billed(&segment[*i])).collect();
         let fresh: Vec<usize> = billed.iter().copied().filter(|i| segment[*i].index > after).collect();
         if let Some(&last) = fresh.last() {
+            let end = &segment[segment.len() - 1];
+            let failed = end.kind == "ERROR_MESSAGE"
+                || matches!(end.status.as_deref(), Some("CANCELED" | "CANCELLED" | "ERROR"));
+            let awaiting_tool = !segment[last].tool_calls.is_empty() && !failed;
+            if i + 2 == starts.len() && (end.running() || awaiting_tool) {
+                break;
+            }
             highest = highest.max(Some(segment[last].index));
             out.turns.push(build_turn(&session, segment, &fresh, fresh.len() < billed.len()));
         }
     }
     out.cursor(&c.id, highest, out.turns.last().map(|t| t.turn_id.clone()));
-    state.cursor = ctx.stored_cursor(HARNESS, &c.id).max(highest.unwrap_or(-1));
-    out.file(&c.transcript, state);
+    for (path, mut state) in states {
+        state.cursor = ctx.stored_cursor(HARNESS, &c.id).max(highest.unwrap_or(-1));
+        out.file(&path, state);
+    }
     out
 }
 
 fn build_turn(session: &Session, segment: &[Step], fresh: &[usize], continuation: bool) -> Turn {
-    let requests: Vec<Request> =
-        fresh.iter().enumerate().map(|(n, i)| build_request(session, segment, *i, n as u64)).collect();
+    let base_id = format!("{}:t:{}", session.id, segment[0].index);
+    let first = fresh[0];
+    let mut activity = Activity::default();
+    let requests =
+        fresh.iter().enumerate().map(|(n, i)| build_request(session, segment, *i, n as u64, &mut activity)).collect();
 
-    let (mut start, mut end) = (None::<i64>, None::<i64>);
-    let mut observe = |from: Option<i64>, to: Option<i64>| {
-        start = start.into_iter().chain(from).min();
-        end = end.max(to);
-    };
-    for s in segment {
+    let (mut started_at, mut ended_at) = (None, None);
+    // Tool results follow the response that asked for them, in the order of its calls.
+    let mut calls = [].iter();
+    let mut question: Option<String> = None;
+    for s in if continuation { &segment[first..] } else { segment } {
         let e = session.enrichment(s);
-        let from = e.and_then(|e| e.started).or(s.created);
-        observe(from, e.and_then(|e| e.completed).or(from));
+        let start = e.and_then(|e| e.started).or(s.created);
+        let completed = e.and_then(|e| e.completed);
+        let first_token = start.zip(e.and_then(|e| e.ttft_ms)).map(|(start, ttft)| start + ttft);
+        started_at = started_at.or(start);
+        ended_at = ended_at.max(completed.or(first_token).or(start));
+        if s.kind == "PLANNER_RESPONSE" {
+            if let Some(branch) = question.take() {
+                activity.resume(start, Some(&branch));
+            }
+            calls = s.tool_calls.iter();
+        } else if s.kind == "GENERIC" {
+            let branch = s.index.to_string();
+            match calls.next().map(String::as_str) {
+                Some(ASK) => {
+                    activity.pause(start, Some(&branch));
+                    question = Some(branch);
+                }
+                Some(_) if completed.is_some() && !s.running() => activity.work(start, completed, &branch),
+                _ => activity.mark_incomplete(),
+            }
+        }
     }
-    for r in &requests {
-        let from = r.started_at.as_deref().and_then(parse_iso);
-        observe(from, from.map(|f| f + r.duration_ms as i64));
-    }
+    let (duration_ms, duration_source) = activity.duration(started_at, ended_at);
     let last = &segment[segment.len() - 1];
-    // Without a recorded completion time the end is only the last step's start: unknown.
-    let reliable = session.enrichment(last).is_some_and(|e| e.completed.is_some());
-    let duration = if reliable {
-        span(start, end)
-            .filter(|d| *d > 0)
-            .map(|d| d as u64)
-            .unwrap_or_else(|| requests.iter().map(|r| r.duration_ms).sum())
-    } else {
-        0
-    };
     let status = match last.status.as_deref() {
         Some("CANCELED") => "cancelled",
         _ if last.kind == "ERROR_MESSAGE" => "error",
         _ => "completed",
     };
-    let base_id = format!("{}:t:{}", session.id, segment[0].index);
     let mut tags = Map::new();
-    tag(&mut tags, "parentConversationId", session.summary.parent.as_deref());
+    tag(&mut tags, "parentSessionId", session.summary.parent.as_deref());
     Turn {
         session_id: session.id.to_owned(),
-        turn_id: if continuation { format!("{base_id}:c:{}", segment[fresh[0]].index) } else { base_id.clone() },
-        parent_turn_id: if continuation { Some(base_id) } else { session.summary.parent.clone() },
+        turn_id: if continuation { format!("{base_id}:c:{}", segment[first].index) } else { base_id.clone() },
+        parent_turn_id: continuation.then_some(base_id),
         harness: HARNESS.into(),
         harness_version: VERSION.get(),
         project_key: session.project_key.clone(),
         status: Some(status.into()),
-        started_at: start.map(to_iso),
-        ended_at: end.map(to_iso).unwrap_or_default(),
-        duration_ms: duration,
+        started_at: started_at.map(to_iso),
+        ended_at: ended_at.map(to_iso).unwrap_or_default(),
+        duration_ms,
+        duration_source,
         requests,
         tags,
+        ..Default::default()
     }
 }
 
-fn build_request(session: &Session, segment: &[Step], i: usize, sequence: u64) -> Request {
+fn build_request(session: &Session, segment: &[Step], i: usize, sequence: u64, activity: &mut Activity) -> Request {
     let s = &segment[i];
     let e = session.enrichment(s).cloned().unwrap_or_default();
     let model = normalize_model(s.model.as_deref().unwrap_or("unknown"), None, None);
     let started_at = e.started.or(s.created);
-    let duration = span(e.started, e.completed)
-        .or_else(|| span(started_at, segment.get(i + 1)?.created).filter(|d| *d <= MAX_FALLBACK_DURATION_MS));
+
+    let next = segment.get(i + 1);
+    let next_started = next.and_then(|n| session.enrichment(n)?.started);
+    let next_at = next_started.or(next.and_then(|n| n.created));
+    let question = s.tool_calls.iter().any(|name| name == ASK);
+    // The recorded completion can include the tools that were called; those are counted separately.
+    let calls_tools = !s.tool_calls.is_empty() && next.is_some_and(|n| n.kind == "GENERIC");
+    let dispatch = (calls_tools && (question || next_started.is_some())).then(|| elapsed(started_at, next_at));
+    let measured = elapsed(started_at, e.completed);
+    let duration = match dispatch {
+        None if question => 0,
+        _ if measured > 0 => measured.min(dispatch.unwrap_or(measured)),
+        _ => estimate_gap(started_at, next_at),
+    };
+    let branch = s.index.to_string();
+    let after = |ms| started_at.map(|t| t + ms);
+    if duration == 0 {
+        activity.mark_incomplete();
+    } else if measured > 0 {
+        activity.work(started_at, after(duration), &branch);
+    } else {
+        activity.estimate(started_at, after(duration), &branch);
+    }
+    if let Some(ttft) = e.ttft_ms.filter(|t| dispatch.is_none_or(|d| *t <= d)) {
+        activity.work(started_at, after(ttft), &branch);
+    }
+
     let status = match s.status.as_deref() {
         Some("CANCELED" | "CANCELLED") => "cancelled",
         Some("ERROR") => "error",
@@ -426,12 +496,9 @@ fn build_request(session: &Session, segment: &[Step], i: usize, sequence: u64) -
     };
     let stop = match status {
         "error" => "error",
-        _ if s.tool_calls > 0 => "tool_use",
+        _ if !s.tool_calls.is_empty() => "tool_use",
         _ => "end_turn",
     };
-    let mut tags = Map::new();
-    tag(&mut tags, "upstreamRequestId", e.upstream_id.as_deref());
-    tag(&mut tags, "toolCallCount", (s.tool_calls > 0).then(|| s.tool_calls.to_string()).as_deref());
     Request {
         request_id: Some(format!("{}:step:{}", session.id, s.index)),
         sequence: Some(sequence),
@@ -445,7 +512,7 @@ fn build_request(session: &Session, segment: &[Step], i: usize, sequence: u64) -
         streaming: Some(true),
         started_at: started_at.map(to_iso),
         ttft_ms: e.ttft_ms.map(|t| t as u64),
-        duration_ms: duration.unwrap_or(0) as u64,
+        duration_ms: duration as u64,
         usage: Usage {
             input_tokens: s.input.or(e.input).unwrap_or(0),
             output_tokens: s.output.or(e.output).unwrap_or(0),
@@ -454,7 +521,6 @@ fn build_request(session: &Session, segment: &[Step], i: usize, sequence: u64) -
             cache_write_tiers: Vec::new(),
             reasoning_tokens: s.reasoning.or(e.reasoning),
         },
-        tags,
         ..Default::default()
     }
 }
@@ -477,16 +543,21 @@ mod tests {
     }
 
     #[test]
-    fn waits_for_quiet_transcripts_then_reports_once() {
+    fn waits_for_the_answer_to_a_tool_call() {
         let dir = tempfile::tempdir().unwrap();
         let transcript = dir.path().join("transcript.jsonl");
-        std::fs::write(
-            &transcript,
-            r#"{"step_index":0,"type":"USER_INPUT","created_at":"2026-01-01T00:00:00Z"}
-{"step_index":1,"type":"PLANNER_RESPONSE","created_at":"2026-01-01T00:00:01Z","model":"gemini-x","input_tokens":5,"output_tokens":2,"tool_calls":[{}]}
-{"step_index":2,"type":"TOOL","created_at":"2026-01-01T00:00:03Z"}"#,
-        )
-        .unwrap();
+        let planner = |step: u32, sec: u32, calls: &str| {
+            format!(
+                r#"{{"step_index":{step},"type":"PLANNER_RESPONSE","created_at":"2026-01-01T00:00:{sec:02}Z","model":"gemini-x","input_tokens":5,"output_tokens":2,"tool_calls":[{calls}]}}"#
+            )
+        };
+        let body = [
+            r#"{"step_index":0,"type":"USER_INPUT","created_at":"2026-01-01T00:00:00Z"}"#.to_owned(),
+            planner(1, 1, r#"{"name":"ask_question"}"#),
+            r#"{"step_index":2,"type":"GENERIC","created_at":"2026-01-01T00:00:03Z"}"#.to_owned(),
+        ]
+        .join("\n");
+        std::fs::write(&transcript, &body).unwrap();
         let c = Conversation {
             id: "c".into(),
             transcript,
@@ -495,14 +566,16 @@ mod tests {
             unchanged: false,
         };
         let mut ctx = ctx();
-        let out = scan(&c, &ctx);
-        assert!(out.turns.is_empty() && out.files[0].1.pending);
+        assert!(scan(&c, &ctx).turns.is_empty());
 
-        ctx.now_ms += super::super::IDLE_FINALIZE_MS * 2;
+        std::fs::write(&c.transcript, format!("{body}\n{}", planner(3, 50, ""))).unwrap();
         let out = scan(&c, &ctx);
-        let (t, r) = (&out.turns[0], &out.turns[0].requests[0]);
-        assert_eq!((t.turn_id.as_str(), t.duration_ms, r.duration_ms), ("c:t:0", 0, 2000));
-        assert_eq!((r.stop_reason.as_deref(), r.tags["toolCallCount"].as_str()), (Some("tool_use"), Some("1")));
+        let t = &out.turns[0];
+        assert_eq!((t.turn_id.as_str(), t.duration_ms, t.duration_source), ("c:t:0", 2000, "estimated"));
+        assert_eq!(
+            t.requests.iter().map(|r| (r.duration_ms, r.stop_reason.as_deref().unwrap())).collect::<Vec<_>>(),
+            [(2000, "tool_use"), (0, "end_turn")]
+        );
         commit(&mut ctx, HARNESS, &out);
         assert!(scan(&c, &ctx).turns.is_empty());
     }

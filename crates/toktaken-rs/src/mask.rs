@@ -1,84 +1,140 @@
-//! Replaces identifiers, project names and tag values with keyed digests before anything leaves the machine.
+//! The boundary between local data and what leaves the machine.
 //!
-//! The digests are stable, so retries still deduplicate and related turns still link up. They are
-//! keyed with a secret that is never uploaded: project names are guessable, and a plain hash of
-//! one could be reversed by hashing candidates.
+//! Identifiers and project names become keyed digests as specified by Telemetry V2
+//! (docs/telemetry-v2-design.md §3): stable, so retries deduplicate and related turns link up, and
+//! keyed with a secret that is never uploaded, because a plain hash of a guessable project name
+//! could be reversed. The key file is the official CLI's, so both produce the same identifiers.
 
 use std::fs;
-use std::io::{ErrorKind, Read};
+use std::io::{ErrorKind, Read, Write};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::Path;
 
 use hmac::{Hmac, Mac};
-use serde_json::Value;
+use serde_json::{Map, Value};
 use sha2::Sha256;
 
 use crate::model::Turn;
-use crate::store::write_atomic;
 
-const ID_PREFIX: &str = "id_";
-const PROJECT_PREFIX: &str = "project_";
-const TAG_PREFIX: &str = "tag_";
-/// Tags holding identifiers, digested like the fields they refer to.
-const ID_TAGS: [&str; 5] =
-    ["agentId", "parentThreadId", "parentSessionId", "parentConversationId", "upstreamRequestId"];
+const MAX_ID_BYTES: usize = 4096;
+/// Tags referring to an entity, digested like the entity itself.
+const ID_TAGS: [(&str, &str); 4] = [
+    ("agentId", "agent"),
+    ("parentSessionId", "session"),
+    ("parentConversationId", "session"),
+    ("parentThreadId", "session"),
+];
+/// Other tags the server accepts. Upstream sends their values as they are; here they are digested.
+const PLAIN_TAGS: [&str; 10] = [
+    "rawProvider",
+    "delegatedHarness",
+    "agent",
+    "terminationReason",
+    "speed",
+    "source",
+    "serviceTier",
+    "originator",
+    "modelRoute",
+    "api",
+];
 
+#[derive(Clone)]
 pub struct Mask([u8; 32]);
 
+/// 32 hex digits.
+pub fn random_id() -> std::io::Result<String> {
+    Ok(hex(&Mask::random()?.0[..16]))
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
 impl Mask {
-    /// Reads the secret, creating it on first use. Losing it changes every identifier, so an
-    /// unreadable file is an error rather than a reason to generate another one.
-    pub fn load(config_dir: &Path, save: bool) -> Result<Self, String> {
-        let path = config_dir.join("mask.key");
+    /// Reads the key of an upstream, creating it on first use. Losing it changes every identifier,
+    /// so a damaged file is an error rather than a reason to generate another one.
+    pub fn load(config_dir: &Path, upstream_id: &str) -> Result<Self, String> {
+        let dir = config_dir.join("privacy").join(upstream_id);
+        let path = dir.join("mask.key");
         let fail = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
-        match fs::read(&path) {
-            Ok(raw) => raw.try_into().map(Mask).map_err(|_| fail(&"not a 32-byte key")),
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if !meta.is_file() || meta.nlink() != 1 => Err(fail(&"not a regular file")),
+            Ok(_) => {
+                let raw = fs::read(&path).map_err(|e| fail(&e))?;
+                raw.try_into().map(Mask).map_err(|_| fail(&"not a 32-byte key"))
+            }
             Err(e) if e.kind() == ErrorKind::NotFound => {
-                let mut key = [0; 32];
-                fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut key)).map_err(|e| fail(&e))?;
-                if save {
-                    write_atomic(&path, &key).map_err(|e| fail(&e))?;
-                }
-                Ok(Mask(key))
+                let mask = Mask::random().map_err(|e| fail(&e))?;
+                fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir).map_err(|e| fail(&e))?;
+                fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(&path)
+                    .and_then(|mut f| f.write_all(&mask.0))
+                    .map_err(|e| fail(&e))?;
+                Ok(mask)
             }
             Err(e) => Err(fail(&e)),
         }
     }
 
-    /// Masked values pass through unchanged, because failed turns return from the spool masked.
-    fn digest(&self, prefix: &str, hex_len: usize, value: &str) -> String {
-        if value
-            .strip_prefix(prefix)
-            .is_some_and(|d| d.len() == hex_len && d.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
-        {
-            return value.to_owned();
+    fn random() -> std::io::Result<Self> {
+        let mut key = [0; 32];
+        fs::File::open("/dev/urandom")?.read_exact(&mut key)?;
+        Ok(Mask(key))
+    }
+
+    fn digest(&self, domain: &str, values: &[&str]) -> Option<String> {
+        if values.iter().any(|v| v.is_empty() || v.len() > MAX_ID_BYTES || v.contains('\0')) {
+            return None;
         }
         let mut mac = Hmac::<Sha256>::new_from_slice(&self.0).expect("any key length is valid");
-        mac.update(prefix.as_bytes());
-        mac.update(value.as_bytes());
-        let hex: String = mac.finalize().into_bytes().iter().map(|b| format!("{b:02x}")).collect();
-        format!("{prefix}{}", &hex[..hex_len])
+        mac.update(format!("toktaken\0v2\0{domain}\0{}", values.join("\0")).as_bytes());
+        Some(hex(&mac.finalize().into_bytes()[..16]))
     }
 
-    fn id(&self, value: &str) -> String {
-        self.digest(ID_PREFIX, 32, value)
-    }
-
-    pub fn apply(&self, t: &mut Turn) {
-        t.session_id = self.id(&t.session_id);
-        t.turn_id = self.id(&t.turn_id);
-        t.parent_turn_id = t.parent_turn_id.as_deref().map(|v| self.id(v));
-        t.project_key = t.project_key.as_deref().map(|v| self.digest(PROJECT_PREFIX, 12, v));
-        let requests = t.requests.iter_mut().map(|r| {
-            r.request_id = r.request_id.as_deref().map(|v| self.id(v));
-            &mut r.tags
-        });
-        for tags in requests.chain([&mut t.tags]) {
-            for (key, value) in tags.iter_mut() {
-                if let Value::String(v) = value {
-                    *v = if ID_TAGS.contains(&key.as_str()) { self.id(v) } else { self.digest(TAG_PREFIX, 12, v) };
-                }
-            }
+    /// The uploadable form of a sanitized turn. `None` if an identifier cannot be represented;
+    /// requests with such identifiers are left out.
+    pub fn wire(&self, raw: &Turn) -> Option<Turn> {
+        let mut t = raw.clone();
+        t.identity_version = 2;
+        t.session_id = self.digest("session", &[&raw.session_id])?;
+        t.turn_id = self.digest("turn", &[&raw.turn_id])?;
+        if let Some(parent) = &raw.parent_turn_id {
+            t.parent_turn_id = Some(self.digest("turn", &[parent])?);
         }
+        if let Some(project) = t.project_key.take() {
+            t.project_id = Some(self.digest("project", &[&project])?);
+        }
+        t.tags = self.tags(&raw.tags)?;
+        t.requests.retain_mut(|r| {
+            let id = r.request_id.as_deref().and_then(|id| self.digest("request", &[&raw.session_id, id]));
+            let tags = self.tags(&r.tags);
+            let valid = id.is_some() && tags.is_some();
+            r.request_id = id;
+            r.tags = tags.unwrap_or_default();
+            valid
+        });
+        (!t.requests.is_empty()).then_some(t)
+    }
+
+    /// Drops tags the server would reject. `None` if a reference cannot be represented.
+    fn tags(&self, raw: &Map<String, Value>) -> Option<Map<String, Value>> {
+        let mut out = Map::new();
+        for (key, value) in raw {
+            let Some(value) = value.as_str().map(str::trim).filter(|v| !v.is_empty()) else { continue };
+            let masked = if let Some((_, domain)) = ID_TAGS.iter().find(|(k, _)| k == key) {
+                self.digest(domain, &[value])?
+            } else if PLAIN_TAGS.contains(&key.as_str()) {
+                let Some(digest) = self.digest("tag", &[value]) else { continue };
+                format!("tag_{}", &digest[..12])
+            } else {
+                continue;
+            };
+            out.insert(key.clone(), masked.into());
+        }
+        Some(out)
     }
 }
 
@@ -89,60 +145,67 @@ mod tests {
 
     fn turn() -> Turn {
         let mut t = Turn {
-            session_id: "session-raw".into(),
-            turn_id: "session-raw:turn-raw".into(),
-            parent_turn_id: Some("session-raw".into()),
-            project_key: Some("org-raw/repo-raw".into()),
+            session_id: "sess-1".into(),
+            turn_id: "turn-1".into(),
+            parent_turn_id: Some("turn-1".into()),
+            project_key: Some("Hanmo123/TokTaken".into()),
             harness: "codex-cli".into(),
-            requests: vec![Request { request_id: Some("request-raw".into()), model: "m".into(), ..Default::default() }],
+            requests: vec![Request { request_id: Some("req-1".into()), model: "m".into(), ..Default::default() }],
             ..Default::default()
         };
-        for key in ID_TAGS {
-            tag(&mut t.tags, key, Some("session-raw"));
-            tag(&mut t.requests[0].tags, key, Some("session-raw"));
-        }
-        tag(&mut t.tags, "originator", Some("app-raw"));
-        tag(&mut t.requests[0].tags, "agent", Some("agent-raw"));
+        tag(&mut t.tags, "parentThreadId", Some("sess-1"));
+        tag(&mut t.tags, "originator", Some("raw app"));
+        tag(&mut t.tags, "unknown", Some("raw"));
+        tag(&mut t.requests[0].tags, "agentId", Some("sess-1"));
         t
     }
 
+    /// Vectors from docs/telemetry-v2-design.md §3.2.
     #[test]
-    fn nothing_raw_remains_and_links_survive() {
+    fn matches_the_specification() {
+        let t = Mask([0; 32]).wire(&turn()).unwrap();
+        assert_eq!(t.session_id, "0b2e1ffa30d6b9ad7700d3b85366c3ca");
+        assert_eq!(t.turn_id, "ac1a0b3eb8aca4c4e8b39021c297a685");
+        assert_eq!(t.project_id.as_deref(), Some("3e134aa70a2f26692776b5c7fb29a622"));
+        assert_eq!(t.requests[0].request_id.as_deref(), Some("7a88f235860502de8f499c4a4313d70c"));
+        assert_eq!(t.parent_turn_id.as_ref(), Some(&t.turn_id));
+        assert_eq!(t.tags["parentThreadId"], t.session_id);
+        assert_ne!(t.requests[0].tags["agentId"], t.session_id);
+    }
+
+    #[test]
+    fn nothing_raw_is_serialized() {
+        let t = turn();
+        let json = serde_json::to_string(&Mask([1; 32]).wire(&t).unwrap()).unwrap();
+        for raw in ["sess-1", "turn-1", "req-1", "Hanmo", "TokTaken", "raw", "unknown", "projectKey"] {
+            assert!(!json.contains(raw), "{raw}: {json}");
+        }
+        assert!(json.starts_with(r#"{"identityVersion":2,"#));
+        assert!(!serde_json::to_string(&t).unwrap().contains("TokTaken"));
+    }
+
+    #[test]
+    fn unrepresentable_ids_are_left_out() {
         let mask = Mask([1; 32]);
         let mut t = turn();
-        mask.apply(&mut t);
-        let json = serde_json::to_string(&t).unwrap();
-        assert!(!json.contains("raw"), "{json}");
-        assert_eq!(t.parent_turn_id.as_ref(), Some(&t.session_id));
-        assert_eq!(t.tags["parentThreadId"], t.session_id);
-        assert_ne!(t.turn_id, t.session_id);
-        assert_eq!(t.harness, "codex-cli");
-        assert!(t.project_key.as_ref().unwrap().starts_with("project_"));
-
-        let once = t.clone();
-        mask.apply(&mut t);
-        assert_eq!(t, once);
+        t.requests.push(Request { request_id: Some("a\0b".into()), ..Default::default() });
+        assert_eq!(mask.wire(&t).unwrap().requests.len(), 1);
+        t.requests.remove(0);
+        assert!(mask.wire(&t).is_none());
+        assert!(mask.wire(&Turn { session_id: "x".repeat(4097), ..turn() }).is_none());
+        assert!(mask.wire(&Turn { session_id: "x".repeat(4096), ..turn() }).is_some());
     }
 
     #[test]
-    fn digests_depend_on_the_secret() {
-        let (mut a, mut b) = (turn(), turn());
-        Mask([1; 32]).apply(&mut a);
-        Mask([2; 32]).apply(&mut b);
-        assert_ne!(a.session_id, b.session_id);
-        assert_ne!(a.project_key, b.project_key);
-    }
-
-    #[test]
-    fn secret_is_created_once_and_never_replaced() {
+    fn keys_are_created_once_per_upstream_and_never_replaced() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("mask.key");
-        Mask::load(dir.path(), false).unwrap();
-        assert!(!path.exists());
-        let first = Mask::load(dir.path(), true).unwrap();
-        assert_eq!(Mask::load(dir.path(), true).unwrap().0, first.0);
+        let first = Mask::load(dir.path(), "a").unwrap();
+        assert_eq!(Mask::load(dir.path(), "a").unwrap().0, first.0);
+        assert_ne!(Mask::load(dir.path(), "b").unwrap().0, first.0);
+        let path = dir.path().join("privacy/a/mask.key");
+        assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o600);
         fs::write(&path, "short").unwrap();
-        assert!(Mask::load(dir.path(), true).is_err());
+        assert!(Mask::load(dir.path(), "a").is_err());
         assert_eq!(fs::read(&path).unwrap(), b"short");
     }
 }

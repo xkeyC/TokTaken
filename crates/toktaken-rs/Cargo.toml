@@ -1,20 +1,23 @@
 [package]
 name = "toktaken-rs"
-# Build metadata keeps the server's semver comparison equal to upstream 0.3.2.
-version = "0.3.2+rs.1"
+# Build metadata keeps the server's semver comparison equal to upstream 0.4.0.
+version = "0.4.0+rs.1"
 edition = "2024"
 description = "Incremental scanner and one-shot uploader for TokTaken telemetry"
 publish = false
 
 [dependencies]
 base64 = "0.22"
+flate2 = "1"
 hmac = "0.12"
 libc = "0.2"
 memchr = "2"
+percent-encoding = "2"
 rusqlite = { version = "0.37", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order", "raw_value"] }
 sha2 = "0.10"
+unicode-normalization = "0.1"
 ureq = "3"
 url = "2"
 zstd = "0.13"

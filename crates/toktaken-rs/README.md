@@ -21,27 +21,24 @@ something is left for the next run, and 2 for invalid arguments.
 Only usage metadata is uploaded: models, token counts, timings, statuses, tool versions and
 subagent roles. Prompts, replies, code and file paths are never part of the payload.
 
-Session, turn, request and agent ids, project names and all tag values are replaced with keyed
-digests, such as `project_3f9a0c1b2d4e`. The key is created on first use in `mask.key` next to
-`config.json` and is never uploaded. Keep it: with a new key, uploading the same data again counts
-it twice. Copy it to other machines if a project should have the same name on all of them.
+Session, turn, request, agent and project ids are keyed digests as defined by
+[Telemetry V2](../../docs/telemetry-v2-design.md). The key is created on first use in
+`privacy/<localId>/mask.key` next to `config.json` and is never uploaded. Keep it: with a new key,
+uploading the same data again counts it twice.
+
+Two things go further than the official CLI:
+
+- Tag values such as the originator are digested as well (`tag_3f9a0c1b2d4e`).
+- No part of a project name is sent. The dashboard shows projects by the start of their id until
+  they are given an alias there.
 
 ## Compatibility with `@toktaken/harness-cli`
 
-- Uses the same `config.json` and environment variables. `login` updates only the server address
-  and device key.
-- Shares `cursors/`, `spool/` and `dead-letter/`, so either tool continues where the other stopped.
-  Turns still queued in the spool are uploaded, masked.
-- Uploads masked ids, which the server cannot match with unmasked ones. Re-uploading data that the
-  official CLI or an earlier version already reported (`--include-reported`) counts it twice,
-  unless the device's old data is deleted first.
-- Keeps its own `scan-state.json` in the state directory. Deleting it only costs a full rescan.
-
-Intended differences:
-
-- Turns with more than 500 requests are split into `<turnId>:part:<n>` instead of being truncated.
-- Durations that do not fit the database's 32-bit columns are reported as 0 (unknown).
-- Antigravity's last turn is reported after 10 idle minutes, because it has no end marker.
+- Speaks Telemetry V2 and uses the same `config.json`, environment variables and identity key, so
+  both tools produce the same ids and the server recognizes data the other one already uploaded.
+- Keeps its own state in `v2/toktaken-rs/` in the state directory. Deleting it costs a full rescan
+  and upload, which the server answers with duplicates.
+- Does not support the `deepseek-harness` and `openclaw` harnesses.
 
 ## How it works
 
@@ -50,5 +47,6 @@ Intended differences:
 - **Upload.** Batches hold up to 100 turns or 512 KiB, with four concurrent requests per upstream. The server
   stores a batch in one transaction, so a failing batch is split until the offending turn is
   alone. That turn goes to the spool, or to `dead-letter/` if it was rejected; the rest is stored.
+  Rate limits are waited out.
 - **Commit.** A session's cursor advances only after all of its turns are settled, about every
   five seconds, so an interrupted run resumes where it stopped.
